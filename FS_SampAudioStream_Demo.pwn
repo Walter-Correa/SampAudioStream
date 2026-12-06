@@ -10,7 +10,7 @@
  *   /audiomenu  or  /sa   - Open the interactive SampAudioStream Control Center
  *
  * Demonstrates ALL 91 SA_* natives, hooked PlayAudioStreamForPlayer / Stop,
- * and ALL 20 plugin callbacks cleanly from in-game menus (no shadow arrays).
+ * and ALL 21 plugin callbacks cleanly from in-game menus (no shadow arrays).
  *
  * Server Folders (plugin config):
  *  - audio.music_dir (scriptfiles/SampAudioStream/music): local music library browsed in
@@ -245,6 +245,7 @@ static stock GetStateLabel(E_SA_STREAM_STATE:st, out[], len = sizeof(out))
         case SA_STATE_FINISHED:  format(out, len, "Finished");
         case SA_STATE_ERROR:     format(out, len, "Error");
         case SA_STATE_SUSPENDED: format(out, len, "Suspended");
+        case SA_STATE_RECONNECTING: format(out, len, "Reconnecting");
         default:                 format(out, len, "Unknown");
     }
 }
@@ -4376,6 +4377,26 @@ public OnAudioStreamChannelQueueEnd(channelid)
 public OnAudioStreamChannelError(channelid, E_SA_ERROR_CODE:error_code, const error_message[])
 {
     printf("[SampAudioStream] Channel #%d error (%d): %s", channelid, _:error_code, error_message);
+    return 1;
+}
+
+// 2.5.0: a network failure retries the same track instead of failing; tell the listeners once
+public OnAudioStreamChannelReconnecting(channelid, attempt, wait_ms, E_SA_ERROR_CODE:error_code, const error_message[])
+{
+    if (attempt == 1)
+    {
+        new msg[112];
+        format(msg, sizeof(msg), "{FFCC00}[Channel #%d] {FFFFFF}Connection lost; reconnecting automatically...", channelid);
+        for (new i = 0; i < MAX_PLAYERS; i++)
+        {
+            if (IsPlayerConnected(i) && SA_IsPlayerInAudioStreamChannel(i, channelid))
+            {
+                SendClientMessage(i, -1, msg);
+            }
+        }
+    }
+    printf("[SampAudioStream] Channel #%d network failure (%d): %s - retry %d in %d ms.",
+        channelid, _:error_code, error_message, attempt, wait_ms);
     return 1;
 }
 

@@ -1,5 +1,6 @@
 #include "sampaudiostream/audio/transcoder.hpp"
 
+#include "sampaudiostream/audio/icy_metadata.hpp"
 #include "sampaudiostream/core/config.hpp"
 #include "sampaudiostream/core/logger.hpp"
 #include "sampaudiostream/core/thread_pool.hpp"
@@ -247,6 +248,84 @@ private:
     std::condition_variable cv_data_;
     std::condition_variable cv_space_;
 };
+
+// Holds the inline ICY titles of a live radio until the song they announce is heard: the first changed block
+// goes out at once (it names the song already playing), later ones once the decoder has read the audio
+// that came before them plus a delay for the listeners' buffers.
+class IcyTitleScheduler {
+public:
+    IcyTitleScheduler(std::function<void(const std::string&)> callback, std::chrono::milliseconds delay)
+        : callback_(std::move(callback)), delay_(delay) {}
+
+    bool Enabled() const { return static_cast<bool>(callback_); }
+
+    // Downloader thread: block = metadata text, audio_offset = audio bytes handed to the decoder before it.
+    void OnBlock(const std::string& block, std::uint64_t audio_offset) {
+        if (!callback_) return;
+        bool fire_now = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (block == last_block_) return;
+            last_block_ = block;
+            if (!first_sent_) {
+                first_sent_ = true;
+                fire_now = true;
+            } else {
+                if (pending_.size() >= kMaxPending) pending_.pop_front();
+                pending_.push_back(Pending{audio_offset, block, {}});
+            }
+        }
+        if (fire_now) callback_(block);
+    }
+
+    // Any thread: fires the titles whose audio has been read (consumed_offset) and whose delay has passed.
+    void Pump(std::uint64_t consumed_offset, std::chrono::steady_clock::time_point now) {
+        if (!callback_) return;
+        std::vector<std::string> due;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto& p : pending_) {
+                if (p.due == std::chrono::steady_clock::time_point{} && consumed_offset >= p.audio_offset) {
+                    p.due = now + delay_;
+                }
+            }
+            while (!pending_.empty() && pending_.front().due != std::chrono::steady_clock::time_point{} &&
+                   now >= pending_.front().due) {
+                due.push_back(std::move(pending_.front().block));
+                pending_.pop_front();
+            }
+        }
+        for (const auto& block : due) callback_(block);
+    }
+
+private:
+    struct Pending {
+        std::uint64_t audio_offset;
+        std::string block;
+        std::chrono::steady_clock::time_point due;
+    };
+    static constexpr std::size_t kMaxPending = 16;
+
+    std::function<void(const std::string&)> callback_;
+    std::chrono::milliseconds delay_;
+    std::mutex mutex_;
+    std::deque<Pending> pending_;
+    std::string last_block_;
+    bool first_sent_{false};
+};
+
+// Request headers for a live radio that wants inline ICY metadata ("Icy-MetaData: 1", any old casing removed).
+HttpClient::HeaderMap WithIcyMetadataRequest(const HttpClient::HeaderMap& headers) {
+    HttpClient::HeaderMap out;
+    for (const auto& kv : headers) {
+        std::string lower_k = kv.first;
+        std::transform(lower_k.begin(), lower_k.end(), lower_k.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower_k != "icy-metadata") out[kv.first] = kv.second;
+    }
+    out["Icy-MetaData"] = "1";
+    return out;
+}
 
 // Unified LAME MP3 encoder with resampling, volume scaling, pause handling, and optional 1x pacing
 class Mp3OutputPipeline {
@@ -2591,19 +2670,38 @@ bool AudioTranscoder::Run(
     // Fast Passthrough path ONLY for live MP3 radios when volume is 100% and no pacing is needed
     bool likely_mp3 = (meta.container_ext == "mp3" || meta.codec == "mp3");
     if (meta.local_file_path.empty() && likely_mp3 && meta.is_live && !cfg.pace_realtime && std::abs(volume_percent.load() - 100.0f) < 0.5f) {
+        // The bytes go to the listeners as they arrive, so a title is due once it arrives plus the delay.
+        IcyTitleScheduler icy_titles(cfg.icy_title_callback, std::chrono::milliseconds(cfg.icy_title_delay_ms));
+        IcyMetadataStripper icy;
+        std::uint64_t audio_written = 0;
         bool ok = HttpClient::StreamGet(
             meta.direct_media_url,
-            meta.http_headers,
+            icy_titles.Enabled() ? WithIcyMetadataRequest(meta.http_headers) : meta.http_headers,
             [&](const std::uint8_t* data, std::size_t size) {
                 while (pause_flag.load() && !cancel_flag.load()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
                 if (cancel_flag.load()) return false;
-                impl_->output_buffer->Write(data, size, cfg.buffer_generation);
+                icy.Feed(
+                    data, size,
+                    [&](const std::uint8_t* audio, std::size_t n) {
+                        impl_->output_buffer->Write(audio, n, cfg.buffer_generation);
+                        audio_written += n;
+                        return true;
+                    },
+                    [&](const std::string& block) { icy_titles.OnBlock(block, audio_written); });
+                icy_titles.Pump(audio_written, std::chrono::steady_clock::now());
                 return true;
             },
             cancel_flag,
-            out_error);
+            out_error,
+            [&](int st, const std::string&, std::int64_t, const HttpClient::HeaderMap& resp_headers) {
+                if (st < 200 || st >= 300) return;
+                icy.Reset(IcyMetadataStripper::ParseMetaInt(HttpClient::FindHeaderIgnoreCase(resp_headers, "icy-metaint")));
+                if (cfg.icy_stream_callback && icy_titles.Enabled()) {
+                    cfg.icy_stream_callback(icy.Active(), HttpClient::FindHeaderIgnoreCase(resp_headers, "icy-name"));
+                }
+            });
         if (!cancel_flag.load()) {
             impl_->output_buffer->MarkEof(cfg.buffer_generation);
         }
@@ -2683,6 +2781,9 @@ bool AudioTranscoder::Run(
         };
 
         PullByteStream pull_stream(512 * 1024, &effective_cancel);
+        IcyMetadataStripper icy;
+        IcyTitleScheduler icy_titles(cfg.icy_title_callback, std::chrono::milliseconds(cfg.icy_title_delay_ms));
+        std::atomic<std::uint64_t> icy_audio_pushed{0};
         std::string dl_error;
         bool hls = IsHlsUrl(current_meta);
         Logger::Instance().Debug(
@@ -2711,6 +2812,7 @@ bool AudioTranscoder::Run(
                 auto step_ms = static_cast<std::uint64_t>(std::max<long long>(
                     0, std::chrono::duration_cast<std::chrono::milliseconds>(now - last_check).count()));
                 last_check = now;
+                icy_titles.Pump(pull_stream.TotalConsumed(), now);
 
                 const std::uint32_t cur_epoch = download_attempt_epoch.load(std::memory_order_acquire);
                 if (cur_epoch != seen_attempt_epoch) {
@@ -2823,10 +2925,13 @@ bool AudioTranscoder::Run(
                     int resp_status = 0;
                     bool unsupported_resume = false;
                     bool reresolved_len_mismatch = false;
-                    HttpClient::HeaderMap hdrs = active_meta.http_headers;
+                    HttpClient::HeaderMap hdrs = icy_titles.Enabled()
+                        ? WithIcyMetadataRequest(active_meta.http_headers)
+                        : active_meta.http_headers;
                     if (attempt_is_range) {
                         hdrs["Range"] = "bytes=" + std::to_string(total_rx) + "-";
                     }
+                    icy.Reset(0);
                     HttpRequestDiagnostics http_diag;
 
                     const bool use_fresh_session = already_re_resolved || (transient_retries > 0);
@@ -2844,12 +2949,29 @@ bool AudioTranscoder::Run(
                                 return false;
                             }
                             total_rx += size;
-                            return pull_stream.Push(data, size, effective_cancel);
+                            return icy.Feed(
+                                data, size,
+                                [&](const std::uint8_t* audio, std::size_t n) {
+                                    if (!pull_stream.Push(audio, n, effective_cancel)) return false;
+                                    icy_audio_pushed.fetch_add(n, std::memory_order_acq_rel);
+                                    return true;
+                                },
+                                [&](const std::string& block) {
+                                    icy_titles.OnBlock(block, icy_audio_pushed.load(std::memory_order_acquire));
+                                });
                         },
                         effective_cancel,
                         attempt_err,
-                        [&](int st, const std::string&, std::int64_t cl, const HttpClient::HeaderMap&) {
+                        [&](int st, const std::string&, std::int64_t cl, const HttpClient::HeaderMap& resp_headers) {
                             resp_status = st;
+                            if ((active_meta.is_live || icy_titles.Enabled()) && !attempt_is_range && st >= 200 && st < 300) {
+                                icy.Reset(IcyMetadataStripper::ParseMetaInt(
+                                    HttpClient::FindHeaderIgnoreCase(resp_headers, "icy-metaint")));
+                                if (cfg.icy_stream_callback && icy_titles.Enabled()) {
+                                    cfg.icy_stream_callback(
+                                        icy.Active(), HttpClient::FindHeaderIgnoreCase(resp_headers, "icy-name"));
+                                }
+                            }
                             if (!logged_first_http) {
                                 logged_first_http = true;
                                 auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(

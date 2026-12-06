@@ -1,3 +1,4 @@
+#include "sampaudiostream/audio/icy_metadata.hpp"
 #include "sampaudiostream/audio/ring_buffer.hpp"
 #include "sampaudiostream/audio/sound_file.hpp"
 #include "sampaudiostream/audio/transcoder.hpp"
@@ -30,6 +31,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -182,6 +184,30 @@ bool RunSubprocessWithDiag(
     }
     return ok;
 }
+
+// Older mock radios answer Icy-MetaData requests with a short ICY body for title polls. Since 2.5.0 the transcoder
+// asks for inline titles too; the first such GET (no Range) of each path is the transcoder's, so it gets the plain
+// stream, like a radio that sends no titles inside its audio, and the title polls those tests cover still run.
+class FirstIcyStreamRequests {
+public:
+    bool IsFirst(const std::string& req) {
+        std::string lower = req;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower.rfind("get ", 0) != 0 || lower.find("\r\nrange:") != std::string::npos ||
+            lower.find("\r\nicy-metadata: 1") == std::string::npos) {
+            return false;
+        }
+        const std::size_t sp = lower.find(' ', 4);
+        const std::string path = lower.substr(4, sp == std::string::npos ? std::string::npos : sp - 4);
+        std::lock_guard<std::mutex> lock(mutex_);
+        return seen_.insert(path).second;
+    }
+
+private:
+    std::mutex mutex_;
+    std::set<std::string> seen_;
+};
 
 void ConfigureTestSocketTimeouts(asio::ip::tcp::socket& sock, int timeout_ms = 5000) {
 #ifdef _WIN32
@@ -591,6 +617,14 @@ struct MockChannelWaitingEvent {
     std::int32_t wait_ms{0};
 };
 
+struct MockChannelReconnectEvent {
+    ChannelId channel_id{INVALID_CHANNEL_ID};
+    std::int32_t attempt{0};
+    std::int32_t wait_ms{0};
+    std::int32_t error_code{0};
+    std::string error_message;
+};
+
 struct MockLiveTitleEvent {
     PlayerId player_id{INVALID_PLAYER_ID};
     StreamId stream_id{INVALID_STREAM_ID};
@@ -622,6 +656,7 @@ public:
     std::vector<MockPlaylistQueuedEvent> playlist_queued_events;
     std::vector<MockWaitingEvent> waiting_events;
     std::vector<MockChannelWaitingEvent> channel_waiting_events;
+    std::vector<MockChannelReconnectEvent> channel_reconnect_events;
     std::vector<MockLiveTitleEvent> live_title_events;
     std::vector<MockChannelLiveTitleEvent> channel_live_title_events;
     std::vector<std::string> callback_names;
@@ -854,6 +889,16 @@ public:
             if (pid && sid && wms) {
                 std::lock_guard<std::mutex> lock(mtx);
                 waiting_events.push_back({*pid, *sid, *wms});
+            }
+        } else if (name == "OnAudioStreamChannelReconnecting" && args.size() >= 5) {
+            auto* cid = std::get_if<std::int32_t>(&args[0]);
+            auto* attempt = std::get_if<std::int32_t>(&args[1]);
+            auto* wms = std::get_if<std::int32_t>(&args[2]);
+            auto* code = std::get_if<std::int32_t>(&args[3]);
+            auto* msg = std::get_if<std::string>(&args[4]);
+            if (cid && attempt && wms && code && msg) {
+                std::lock_guard<std::mutex> lock(mtx);
+                channel_reconnect_events.push_back({*cid, *attempt, *wms, *code, *msg});
             }
         } else if (name == "OnAudioStreamChannelTrackWaiting" && args.size() >= 2) {
             auto* cid = std::get_if<std::int32_t>(&args[0]);
@@ -12572,6 +12617,23 @@ void TestRound51YouTubeAutoCookies() {
 
         TEST_CHECK(!StreamResolver::IsYouTubeAuthChallenge("ERROR: Video unavailable", &age));
         TEST_CHECK(!age);
+
+        // Extractor errors: the final ERROR line wins over the retry warnings printed before it.
+        const std::string retry_warning =
+            "WARNING: [youtube] HTTPSConnection(host='www.youtube.com', port=443): Failed to resolve "
+            "'www.youtube.com' ([Errno 11001] getaddrinfo failed). Retrying (1/3)...\r\n";
+        TEST_CHECK(StreamResolver::SummarizeExtractorError(
+            retry_warning + retry_warning + retry_warning +
+            "ERROR: [youtube] abc: Unable to download API page: Failed to resolve 'www.youtube.com'\r\n") ==
+            "ERROR: [youtube] abc: Unable to download API page: Failed to resolve 'www.youtube.com'");
+        TEST_CHECK(StreamResolver::SummarizeExtractorError(retry_warning + "  Something else failed  \n") ==
+                   "Something else failed");
+        TEST_CHECK(StreamResolver::SummarizeExtractorError("WARNING: only a warning\n") == "WARNING: only a warning");
+        TEST_CHECK(StreamResolver::SummarizeExtractorError(
+            "ERROR: unable to open https://media.example.com/a.mp4?sig=secret&ip=1.2.3.4 now") ==
+            "ERROR: unable to open https://media.example.com/a.mp4 now");
+        TEST_CHECK(StreamResolver::SummarizeExtractorError("\r\n  \n").empty());
+        TEST_CHECK(StreamResolver::SummarizeExtractorError("ERROR: a\nERROR: b") == "ERROR: b");
     }
 
     // Setup fake browser tree (both Firefox older/newer and Chrome even newer)
@@ -13441,7 +13503,8 @@ void TestRound52PartBUnifiedConfig() {
         "    {\n"
         "        \"max_channels\": 100,\n"
         "        \"max_queue_per_channel\": 50,\n"
-        "        \"channel_restore_grace_seconds\": 300\n"
+        "        \"channel_restore_grace_seconds\": 300,\n"
+        "        \"reconnect_seconds\": 600\n"
         "    },\n"
         "    \"extractor\":\n"
         "    {\n"
@@ -13634,7 +13697,7 @@ void TestRound52PartBUnifiedConfig() {
         ConfigManager::ProvideOmpDefaults(writer);
 
         const std::vector<ConfigSchemaFieldInfo> schema = ConfigManager::GetUnifiedSchemaFields();
-        TEST_CHECK(schema.size() == 41);
+        TEST_CHECK(schema.size() == 42);
         TEST_CHECK(registered_omp_keys.size() == schema.size());
         for (std::size_t i = 0; i < schema.size(); ++i) {
             TEST_CHECK(registered_omp_keys[i] == ("sampaudiostream." + schema[i].full_key));
@@ -15058,6 +15121,8 @@ void TestRound63Features() {
         std::atomic<bool> radio_use_title_two{false};
         std::atomic<int> vod_icy_probe_count{0};
         const std::string wav_long = BuildTestWavBytes(44100, 12000);
+        // The radio is paced in real time and must outlast the test on slow runners
+        const std::string radio_wav = BuildTestWavBytes(44100, 120000);
 
         asio::io_context srv_io;
         asio::ip::tcp::acceptor acc(
@@ -15078,6 +15143,7 @@ void TestRound63Features() {
             return pkt;
         };
 
+        std::atomic<int> radio_stream_conns{0};
         std::thread thr([&]() {
             while (!stop.load()) {
                 asio::error_code aec;
@@ -15086,7 +15152,7 @@ void TestRound63Features() {
                 if (aec || stop.load()) break;
                 std::lock_guard<std::mutex> lk(srv_mtx);
                 srv_sockets.push_back(sock);
-                srv_workers.emplace_back([sock, &radio_poll_count, &radio_use_title_two, &vod_icy_probe_count, &wav_long, &make_icy_packet]() {
+                srv_workers.emplace_back([sock, &stop, &radio_poll_count, &radio_use_title_two, &vod_icy_probe_count, &wav_long, &radio_wav, &make_icy_packet, &radio_stream_conns]() {
                     std::string req;
                     std::array<char, 1024> tmp{};
                     while (req.find("\r\n\r\n") == std::string::npos) {
@@ -15100,9 +15166,18 @@ void TestRound63Features() {
                         sock->close(sec);
                         return;
                     }
-                    const bool wants_icy = (req.find("Icy-MetaData: 1") != std::string::npos) ||
-                                           (req.find("icy-metadata: 1") != std::string::npos);
-                    if (req.find("/vod.wav") != std::string::npos) {
+                    std::string lower_req = req;
+                    std::transform(lower_req.begin(), lower_req.end(), lower_req.begin(),
+                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    const bool has_icy = lower_req.find("\r\nicy-metadata: 1") != std::string::npos;
+                    const bool is_head = lower_req.rfind("head ", 0) == 0;
+                    const std::size_t range_pos = lower_req.find("\r\nrange: bytes=");
+                    const bool has_range = range_pos != std::string::npos;
+                    const bool is_vod = lower_req.find("/vod.wav") != std::string::npos;
+                    // The radio's transcoder connection stays open; an ICY request made while it is open is a title
+                    // poll. Probes (HEAD) and resumes (Range) always belong to the stream itself.
+                    const bool wants_icy = has_icy && !is_head && !has_range && (is_vod || radio_stream_conns.load() > 0);
+                    if (is_vod) {
                         if (wants_icy) vod_icy_probe_count.fetch_add(1);
                         const std::string resp =
                             "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
@@ -15120,13 +15195,42 @@ void TestRound63Features() {
                                 body;
                             asio::error_code ec;
                             asio::write(*sock, asio::buffer(resp), ec);
-                        } else {
-                            // Main stream connection serving WAV so channel/session stays Playing during test
-                            const std::string resp =
+                        } else if (is_head) {
+                            const std::string head =
                                 "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
-                                std::to_string(wav_long.size()) + "\r\nConnection: close\r\n\r\n" + wav_long;
+                                std::to_string(radio_wav.size()) + "\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
                             asio::error_code ec;
-                            asio::write(*sock, asio::buffer(resp), ec);
+                            asio::write(*sock, asio::buffer(head), ec);
+                        } else {
+                            // Main stream connection: 3 s at once, then the rest in real time like a live radio,
+                            // so the channel stays Playing during the test. A resume (Range) continues from its byte.
+                            std::size_t sent = 0;
+                            if (has_range) {
+                                sent = static_cast<std::size_t>(std::strtoull(lower_req.c_str() + range_pos + 15, nullptr, 10));
+                                sent = std::min(sent, radio_wav.size());
+                            }
+                            const std::string head = has_range
+                                ? "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nContent-Length: " +
+                                      std::to_string(radio_wav.size() - sent) + "\r\nContent-Range: bytes " +
+                                      std::to_string(sent) + "-" + std::to_string(radio_wav.size() - 1) + "/" +
+                                      std::to_string(radio_wav.size()) + "\r\nConnection: close\r\n\r\n"
+                                : "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
+                                      std::to_string(radio_wav.size()) + "\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+                            radio_stream_conns.fetch_add(1);
+                            asio::error_code ec;
+                            asio::write(*sock, asio::buffer(head), ec);
+                            const std::size_t burst_end = std::min<std::size_t>(radio_wav.size(), sent + 44 + 88200 * 3);
+                            if (!ec && burst_end > sent) {
+                                asio::write(*sock, asio::buffer(radio_wav.data() + sent, burst_end - sent), ec);
+                                sent = burst_end;
+                            }
+                            while (!ec && sent < radio_wav.size() && !stop.load()) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                                const std::size_t n = std::min<std::size_t>(8820, radio_wav.size() - sent);
+                                asio::write(*sock, asio::buffer(radio_wav.data() + sent, n), ec);
+                                sent += n;
+                            }
+                            radio_stream_conns.fetch_sub(1);
                         }
                     }
                     asio::error_code sec;
@@ -15148,6 +15252,7 @@ void TestRound63Features() {
         cfg.pawn_text_encoding = "utf8";
         cfg.live_title_poll_seconds = 30;
         cfg.debug_logging = false;
+        cfg.auto_download_extractor = false;
 
         AudioEngine engine(host, cfg);
         TEST_CHECK(engine.Initialize());
@@ -15174,11 +15279,13 @@ void TestRound63Features() {
             return engine.GetChannelState(ch) == StreamState::Playing;
         }));
 
-        // Initial automatic poll should receive "Song One" once and emit 1 channel callback
+        // The mock radio sends no inline metadata to the transcoder, so the poll takes over once the grace ends
+        TEST_CHECK(wait_until([&]() { return radio_stream_conns.load() > 0; }));
+        engine.PollLiveTitlesAtForTesting(std::chrono::steady_clock::now() + std::chrono::seconds(11));
         TEST_CHECK(wait_until([&]() {
             std::lock_guard<std::mutex> lk(host.mtx);
             return !host.channel_live_title_events.empty();
-        }));
+        }, 15000));
         {
             std::lock_guard<std::mutex> lk(host.mtx);
             TEST_CHECK(host.channel_live_title_events.size() == 1);
@@ -15259,7 +15366,7 @@ void TestRound63Features() {
             TrackMetadata m;
             StreamState st = StreamState::Idle;
             return engine.GetStreamInfo(sid, m, st) && st == StreamState::Playing && vod_icy_probe_count.load() >= 1;
-        }));
+        }, 15000));
         const int probes_after_first = vod_icy_probe_count.load();
         engine.PollLiveTitlesAtForTesting(std::chrono::steady_clock::now() + std::chrono::seconds(120));
         PumpEngineTicks(engine, 8);
@@ -15852,8 +15959,12 @@ void TestRound68Features() {
         std::mutex srv_mtx;
         std::vector<std::shared_ptr<asio::ip::tcp::socket>> srv_sockets;
         std::vector<std::thread> srv_workers;
-        const std::string wav_long = BuildTestWavBytes(22050, 20000);
+        const std::string wav_long = BuildTestWavBytes(22050, 60000);
 
+        FirstIcyStreamRequests first_icy;
+        std::atomic<int> probed_gets{0};
+        std::atomic<int> live_gets{0};
+        std::atomic<int> session_gets{0};
         std::thread thr([&]() {
             while (!stop.load()) {
                 asio::error_code aec;
@@ -15862,7 +15973,7 @@ void TestRound68Features() {
                 if (aec || stop.load()) break;
                 std::lock_guard<std::mutex> lk(srv_mtx);
                 srv_sockets.push_back(sock);
-                srv_workers.emplace_back([sock, &wav_long, &make_icy_packet]() {
+                srv_workers.emplace_back([sock, &stop, &wav_long, &make_icy_packet, &first_icy, &probed_gets, &live_gets, &session_gets]() {
                     std::string req;
                     std::array<char, 1024> tmp{};
                     while (req.find("\r\n\r\n") == std::string::npos) {
@@ -15877,9 +15988,15 @@ void TestRound68Features() {
                         return;
                     }
                     const bool is_head = (req.rfind("HEAD ", 0) == 0);
-                    const bool wants_icy = (req.find("Icy-MetaData: 1") != std::string::npos) ||
-                                           (req.find("icy-metadata: 1") != std::string::npos);
+                    const bool wants_icy = ((req.find("Icy-MetaData: 1") != std::string::npos) ||
+                                            (req.find("icy-metadata: 1") != std::string::npos)) &&
+                                           !first_icy.IsFirst(req);
                     const bool is_probed_route = (req.find("/probed_station") != std::string::npos);
+                    if (req.rfind("GET ", 0) == 0) {
+                        if (is_probed_route) probed_gets.fetch_add(1);
+                        if (req.find("/live.mp3") != std::string::npos) live_gets.fetch_add(1);
+                        if (req.find("/session.mp3") != std::string::npos) session_gets.fetch_add(1);
+                    }
                     const std::string station_hdr = is_probed_route
                         ? (wants_icy && !is_head && req.find("Range:") == std::string::npos ? "Different Poll FM" : "Probed Station FM")
                         : "Radio Teste";
@@ -15897,11 +16014,20 @@ void TestRound68Features() {
                         asio::error_code ec;
                         asio::write(*sock, asio::buffer(resp), ec);
                     } else {
-                        const std::string resp =
+                        // 3 s at once, then the rest in real time, so a live channel or session keeps playing
+                        const std::string head =
                             "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
-                            std::to_string(wav_long.size()) + "\r\nConnection: close\r\n\r\n" + wav_long;
+                            std::to_string(wav_long.size()) + "\r\nConnection: close\r\n\r\n";
                         asio::error_code ec;
-                        asio::write(*sock, asio::buffer(resp), ec);
+                        asio::write(*sock, asio::buffer(head), ec);
+                        std::size_t sent = std::min<std::size_t>(wav_long.size(), 44 + 44100 * 3);
+                        if (!ec) asio::write(*sock, asio::buffer(wav_long.data(), sent), ec);
+                        while (!ec && sent < wav_long.size() && !stop.load()) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                            const std::size_t n = std::min<std::size_t>(4410, wav_long.size() - sent);
+                            asio::write(*sock, asio::buffer(wav_long.data() + sent, n), ec);
+                            sent += n;
+                        }
                     }
                     asio::error_code sec;
                     sock->close(sec);
@@ -15942,7 +16068,7 @@ void TestRound68Features() {
 
         const std::string base = "http://127.0.0.1:" + std::to_string(port);
 
-        // 4a. Channel playing .mp3 radio link -> starts as provisional "live.mp3", replaced by "Radio Teste" on first poll
+        // 4a. Channel playing .mp3 radio link -> the link probe sees icy-* headers: live, titled "Radio Teste" from the start
         ChannelId ch_mp3 = engine.CreateChannel("ChannelOne", 1, "", ChannelDestroyMode::Manual, 0, false);
         TEST_CHECK(ch_mp3 != INVALID_CHANNEL_ID);
         TEST_CHECK(engine.JoinChannel(1, ch_mp3));
@@ -15954,13 +16080,16 @@ void TestRound68Features() {
         {
             std::lock_guard<std::mutex> lk(host.mtx);
             TEST_CHECK(host.channel_track_starts.size() == 1);
-            TEST_CHECK(host.channel_track_starts[0].title == "live");
+            TEST_CHECK(host.channel_track_starts[0].title == "Radio Teste");
         }
 
+        // The mock sends no inline metadata to the transcoder, so the poll after the grace brings the song
+        TEST_CHECK(wait_until([&]() { return live_gets.load() >= 1; }));
+        engine.PollLiveTitlesAtForTesting(std::chrono::steady_clock::now() + std::chrono::seconds(11));
         TEST_CHECK(wait_until([&]() {
             std::lock_guard<std::mutex> lk(host.mtx);
             return !host.channel_live_title_events.empty();
-        }));
+        }, 15000));
         ChannelInfo cinfo{};
         TEST_CHECK(engine.GetChannelInfo(ch_mp3, cinfo));
         TEST_CHECK(cinfo.current_track_title == "Radio Teste");
@@ -15982,6 +16111,8 @@ void TestRound68Features() {
             StreamState sst = StreamState::Idle;
             return engine.GetStreamInfo(sid, sm, sst) && sst == StreamState::Playing;
         }));
+        TEST_CHECK(wait_until([&]() { return session_gets.load() >= 1; }));
+        engine.PollLiveTitlesAtForTesting(std::chrono::steady_clock::now() + std::chrono::seconds(11));
         std::string ready_endpoint_url;
         TEST_CHECK(wait_until([&]() {
             std::lock_guard<std::mutex> lk(host.mtx);
@@ -15991,11 +16122,12 @@ void TestRound68Features() {
                 }
             }
             return !host.live_title_events.empty() && !ready_endpoint_url.empty();
-        }));
+        }, 15000));
         TrackMetadata s_meta{};
         StreamState s_state = StreamState::Idle;
         TEST_CHECK(engine.GetStreamInfo(sid, s_meta, s_state));
         TEST_CHECK(s_meta.title == "Radio Teste");
+        TEST_CHECK(s_meta.is_live);
         std::string s_live;
         TEST_CHECK(engine.GetStreamLiveTitle(sid, s_live) && s_live == "Song - Artist");
 
@@ -16027,10 +16159,13 @@ void TestRound68Features() {
             TEST_CHECK(host.channel_track_starts.size() == 1);
             TEST_CHECK(host.channel_track_starts[0].title == "Probed Station FM");
         }
+        // The short mock "live" stream ends within seconds, so the poll that follows the grace runs right away
+        TEST_CHECK(wait_until([&]() { return probed_gets.load() >= 1; }));
+        engine.PollLiveTitlesAtForTesting(std::chrono::steady_clock::now() + std::chrono::seconds(11));
         TEST_CHECK(wait_until([&]() {
             std::lock_guard<std::mutex> lk(host.mtx);
             return !host.channel_live_title_events.empty();
-        }));
+        }, 15000));
         ChannelInfo pinfo{};
         TEST_CHECK(engine.GetChannelInfo(ch_probed, pinfo));
         TEST_CHECK(pinfo.current_track_title == "Probed Station FM");
@@ -16171,6 +16306,7 @@ void TestRound69Features() {
         std::vector<std::thread> srv_workers;
         const std::string wav_long = BuildTestWavBytes(22050, 20000);
 
+        FirstIcyStreamRequests first_icy;
         std::thread thr([&]() {
             while (!stop.load()) {
                 asio::error_code aec;
@@ -16179,7 +16315,7 @@ void TestRound69Features() {
                 if (aec || stop.load()) break;
                 std::lock_guard<std::mutex> lk(srv_mtx);
                 srv_sockets.push_back(sock);
-                srv_workers.emplace_back([sock, &wav_long, &make_icy_packet, &silent_session_icy_polls]() {
+                srv_workers.emplace_back([sock, &wav_long, &make_icy_packet, &silent_session_icy_polls, &first_icy]() {
                     std::string req;
                     std::array<char, 1024> tmp{};
                     while (req.find("\r\n\r\n") == std::string::npos) {
@@ -16193,8 +16329,9 @@ void TestRound69Features() {
                         sock->close(sec);
                         return;
                     }
-                    const bool wants_icy = (req.find("Icy-MetaData: 1") != std::string::npos) ||
-                                           (req.find("icy-metadata: 1") != std::string::npos);
+                    const bool wants_icy = ((req.find("Icy-MetaData: 1") != std::string::npos) ||
+                                            (req.find("icy-metadata: 1") != std::string::npos)) &&
+                                           !first_icy.IsFirst(req);
                     if (wants_icy) {
                         if (req.find("/silent_fx.mp3") != std::string::npos) {
                             silent_session_icy_polls.fetch_add(1);
@@ -16267,7 +16404,7 @@ void TestRound69Features() {
         TEST_CHECK(wait_until([&]() {
             std::lock_guard<std::mutex> lk(host.mtx);
             return !host.channel_live_title_events.empty();
-        }));
+        }, 15000));
         ChannelInfo cinfo{};
         TEST_CHECK(engine.GetChannelInfo(ch, cinfo));
         TEST_CHECK(cinfo.current_track_title == "Radio R69");
@@ -17520,6 +17657,621 @@ void TestRound74LocalFilePullBuffer() {
         std::cout << "[TIME] " #fn " " << _ms << " ms\n";                                     \
     } while (0)
 
+void TestRound78ChannelReconnect() {
+    TEST_PHASE("0. Network failure classification and default window");
+    {
+        TEST_CHECK(PluginConfig{}.channel_reconnect_seconds == 600);
+        TEST_CHECK(AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "DNS resolution failed for radio.example.com"));
+        TEST_CHECK(AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "WinHTTP error code 12002"));
+        TEST_CHECK(AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "WinHTTP error code 12030 (after 3 attempts)"));
+        TEST_CHECK(AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "Couldn't resolve host name"));
+        TEST_CHECK(AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "Failure when receiving data from the peer"));
+        TEST_CHECK(AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "TCP connect failed: connection refused (10061)"));
+        TEST_CHECK(AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "Live audio stream disconnected unexpectedly"));
+        TEST_CHECK(AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "HTTP/ICY response header: connection reset by peer"));
+        TEST_CHECK(AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "HTTP/ICY response header: timed out"));
+        TEST_CHECK(AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "Server returned nothing"));
+        TEST_CHECK(!AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "Malformed HTTP/ICY response header"));
+        TEST_CHECK(AudioEngine::IsTransientNetworkFailure(ErrorCode::ExtractionFailed,
+            "ERROR: [youtube] abc: Unable to download API page: <urlopen error [Errno 11001] getaddrinfo failed>"));
+        TEST_CHECK(!AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "HTTP status 404"));
+        TEST_CHECK(!AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "HTTP status 503 (after 3 attempts)"));
+        TEST_CHECK(!AudioEngine::IsTransientNetworkFailure(ErrorCode::ExtractionFailed, "ERROR: [youtube] abc: Video unavailable"));
+        TEST_CHECK(!AudioEngine::IsTransientNetworkFailure(ErrorCode::ExtractionFailed, "ERROR: HTTP Error 403: Forbidden (read timed out)"));
+        TEST_CHECK(!AudioEngine::IsTransientNetworkFailure(ErrorCode::NetworkError, "WinHTTP error code 12002 after HTTP Error 503"));
+        TEST_CHECK(!AudioEngine::IsTransientNetworkFailure(ErrorCode::InvalidUrl, "DNS resolution failed for x"));
+        TEST_CHECK(!AudioEngine::IsTransientNetworkFailure(ErrorCode::InternalError, "Transcoder queue wait timed out after 5s"));
+        TEST_CHECK(!AudioEngine::IsTransientNetworkFailure(ErrorCode::TranscodeError, "No decodable audio frames received within 20s"));
+    }
+
+    // Loopback media server: while offline it reads the request and resets the connection.
+    const std::string long_wav = BuildTestWavBytes(16000, 60000);
+    asio::io_context io;
+    asio::ip::tcp::acceptor acceptor(io, asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+    const unsigned short port = acceptor.local_endpoint().port();
+    const std::string base = "http://127.0.0.1:" + std::to_string(port);
+    std::atomic<bool> stop_srv{false};
+    std::atomic<bool> online{false};
+    std::mutex workers_mtx;
+    std::vector<std::thread> workers;
+    std::thread srv_thread([&]() {
+        while (!stop_srv.load()) {
+            asio::error_code ec;
+            acceptor.non_blocking(true, ec);
+            auto sock = std::make_shared<asio::ip::tcp::socket>(io);
+            acceptor.accept(*sock, ec);
+            if (ec == asio::error::would_block || ec == asio::error::try_again) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            if (ec) break;
+            ConfigureTestSocketTimeouts(*sock);
+            std::lock_guard<std::mutex> wlk(workers_mtx);
+            workers.emplace_back([sock, &long_wav, &online, &stop_srv]() {
+                asio::error_code rec;
+                asio::streambuf sbuf;
+                asio::read_until(*sock, sbuf, "\r\n\r\n", rec);
+                if (rec) return;
+                std::istream is(&sbuf);
+                std::string method, path;
+                is >> method >> path;
+                if (!online.load()) {
+                    asio::error_code lec;
+                    sock->set_option(asio::socket_base::linger(true, 0), lec);
+                    sock->close(lec);
+                    return;
+                }
+                if (path.find("/bad") != std::string::npos) {
+                    std::string resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    asio::error_code wec;
+                    asio::write(*sock, asio::buffer(resp), wec);
+                    return;
+                }
+                std::string resp =
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
+                    std::to_string(long_wav.size()) + "\r\nConnection: close\r\n\r\n";
+                asio::error_code wec;
+                asio::write(*sock, asio::buffer(resp), wec);
+                if (method == "HEAD" || wec) return;
+                // Paced body so the track keeps playing until the test stops it.
+                std::size_t sent = 0;
+                while (sent < long_wav.size() && !stop_srv.load()) {
+                    const std::size_t n = std::min<std::size_t>(32000, long_wav.size() - sent);
+                    asio::write(*sock, asio::buffer(long_wav.data() + sent, n), wec);
+                    if (wec) return;
+                    sent += n;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+            });
+        }
+    });
+
+    auto make_cfg = [](std::uint32_t reconnect_seconds) {
+        PluginConfig cfg;
+        cfg.bind_ip = "127.0.0.1";
+        cfg.public_ip = "127.0.0.1";
+        cfg.http_port = "0";
+        cfg.auto_download_extractor = false;
+        cfg.allow_private_network_urls = true;
+        cfg.transcoder_burst_ms = 2000;
+        cfg.channel_reconnect_seconds = reconnect_seconds;
+        return cfg;
+    };
+    auto wait_until = [](AudioEngine& engine, int seconds, const std::function<bool()>& done) {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        while (std::chrono::steady_clock::now() < dl) {
+            engine.Tick();
+            if (done()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        return done();
+    };
+    auto count_track_starts = [](MockPlatformHost& host, ChannelId cid) {
+        std::lock_guard<std::mutex> lk(host.mtx);
+        return std::count_if(host.channel_track_starts.begin(), host.channel_track_starts.end(),
+            [cid](const MockChannelTrackStartEvent& e) { return e.channel_id == cid; });
+    };
+    auto count_plays = [](MockPlatformHost& host, PlayerId pid) {
+        std::lock_guard<std::mutex> lk(host.mtx);
+        return std::count_if(host.events.begin(), host.events.end(),
+            [pid](const MockAudioEvent& e) { return e.player_id == pid && e.play; });
+    };
+
+    TEST_PHASE("1. Network failure waits and retries instead of failing; listeners return when audio arrives");
+    {
+        MockPlatformHost host;
+        host.players = {{1, {0.0f, 0.0f, 0.0f}, 0, 0}};
+        host.player_names = {{1, "Alice"}};
+        AudioEngine engine(host, make_cfg(120));
+        TEST_CHECK(engine.Initialize());
+        const ChannelId ch = engine.CreateChannel("Radio", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        TEST_CHECK(ch != INVALID_CHANNEL_ID);
+        TEST_CHECK(engine.JoinChannel(1, ch));
+        online.store(false);
+        TEST_CHECK(engine.PlayChannel(ch, base + "/live.wav"));
+        TEST_CHECK(wait_until(engine, 25, [&]() {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            return !host.channel_reconnect_events.empty();
+        }));
+        const auto starts_before = count_track_starts(host, ch);
+        const auto plays_before = count_plays(host, 1);
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            TEST_CHECK(host.channel_reconnect_events.size() == 1);
+            TEST_CHECK(host.channel_reconnect_events[0].channel_id == ch);
+            TEST_CHECK(host.channel_reconnect_events[0].attempt == 1);
+            TEST_CHECK(host.channel_reconnect_events[0].wait_ms == 5000);
+            TEST_CHECK(host.channel_reconnect_events[0].error_code == static_cast<std::int32_t>(ErrorCode::NetworkError));
+            TEST_CHECK(host.channel_errors.empty());
+        }
+        TEST_CHECK(engine.GetChannelState(ch) == StreamState::Reconnecting);
+
+        online.store(true);
+        TEST_CHECK(wait_until(engine, 20, [&]() { return count_track_starts(host, ch) > starts_before; }));
+        TEST_CHECK(engine.GetChannelState(ch) == StreamState::Playing);
+        TEST_CHECK(count_plays(host, 1) > plays_before);
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            TEST_CHECK(host.channel_reconnect_events.size() == 1);
+            TEST_CHECK(host.channel_errors.empty());
+        }
+
+        TEST_PHASE("1b. HTTP errors are not retried");
+        TEST_CHECK(engine.PlayChannel(ch, base + "/bad"));
+        TEST_CHECK(wait_until(engine, 10, [&]() {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            return !host.channel_errors.empty();
+        }));
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            TEST_CHECK(host.channel_reconnect_events.size() == 1);
+        }
+
+        TEST_PHASE("1c. Stopping a waiting channel cancels the retry");
+        online.store(false);
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            host.channel_reconnect_events.clear();
+            host.channel_errors.clear();
+        }
+        TEST_CHECK(engine.PlayChannel(ch, base + "/live2.wav"));
+        TEST_CHECK(wait_until(engine, 25, [&]() {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            return !host.channel_reconnect_events.empty();
+        }));
+        const auto starts_at_stop = count_track_starts(host, ch);
+        TEST_CHECK(engine.StopChannel(ch));
+        online.store(true);
+        wait_until(engine, 7, []() { return false; });
+        TEST_CHECK(count_track_starts(host, ch) == starts_at_stop);
+        TEST_CHECK(engine.GetChannelState(ch) != StreamState::Reconnecting);
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            TEST_CHECK(host.channel_reconnect_events.size() == 1);
+            TEST_CHECK(host.channel_errors.empty());
+        }
+        engine.Shutdown();
+    }
+
+    TEST_PHASE("2. Window ends: failed retries stay silent, then the usual error fires once");
+    {
+        MockPlatformHost host;
+        host.players = {{1, {0.0f, 0.0f, 0.0f}, 0, 0}};
+        host.player_names = {{1, "Alice"}};
+        AudioEngine engine(host, make_cfg(6));
+        TEST_CHECK(engine.Initialize());
+        const ChannelId ch = engine.CreateChannel("Radio", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        TEST_CHECK(engine.JoinChannel(1, ch));
+        online.store(false);
+        TEST_CHECK(engine.PlayChannel(ch, base + "/live.wav"));
+        TEST_CHECK(wait_until(engine, 25, [&]() {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            return !host.channel_reconnect_events.empty();
+        }));
+        const auto starts_after_first = count_track_starts(host, ch);
+        const auto plays_after_first = count_plays(host, 1);
+        TEST_CHECK(wait_until(engine, 30, [&]() {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            return !host.channel_errors.empty();
+        }));
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            TEST_CHECK(host.channel_reconnect_events.size() == 1);
+            TEST_CHECK(host.channel_errors.size() == 1);
+            TEST_CHECK(host.channel_errors[0].channel_id == ch);
+        }
+        TEST_CHECK(count_track_starts(host, ch) == starts_after_first);
+        TEST_CHECK(count_plays(host, 1) == plays_after_first);
+        TEST_CHECK(engine.GetChannelState(ch) != StreamState::Reconnecting);
+        engine.Shutdown();
+    }
+
+    TEST_PHASE("3. reconnect_seconds = 0 keeps the old behaviour");
+    {
+        MockPlatformHost host;
+        AudioEngine engine(host, make_cfg(0));
+        TEST_CHECK(engine.Initialize());
+        const ChannelId ch = engine.CreateChannel("Radio", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        online.store(false);
+        TEST_CHECK(engine.PlayChannel(ch, base + "/live.wav"));
+        TEST_CHECK(wait_until(engine, 25, [&]() {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            return !host.channel_errors.empty();
+        }));
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            TEST_CHECK(host.channel_reconnect_events.empty());
+        }
+        engine.Shutdown();
+    }
+
+    stop_srv.store(true);
+    asio::error_code cec;
+    acceptor.close(cec);
+    if (srv_thread.joinable()) srv_thread.join();
+    {
+        std::lock_guard<std::mutex> wlk(workers_mtx);
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+    }
+    std::cout << "[PASS] TestRound78ChannelReconnect\n";
+}
+
+void TestRound79InlineIcyTitles() {
+    auto icy_packet = [](const std::string& text) {
+        const std::size_t blocks = (text.size() + 15) / 16;
+        std::string pkt(1, static_cast<char>(blocks));
+        pkt += text;
+        pkt.append(blocks * 16 - text.size(), '\0');
+        return pkt;
+    };
+
+    TEST_PHASE("0. ICY metadata blocks are removed from the audio at any chunk split");
+    {
+        TEST_CHECK(IcyMetadataStripper::ParseMetaInt("16000") == 16000);
+        TEST_CHECK(IcyMetadataStripper::ParseMetaInt(" 8192 ") == 8192);
+        TEST_CHECK(IcyMetadataStripper::ParseMetaInt("") == 0);
+        TEST_CHECK(IcyMetadataStripper::ParseMetaInt("abc") == 0);
+        TEST_CHECK(IcyMetadataStripper::ParseMetaInt("-5") == 0);
+        TEST_CHECK(IcyMetadataStripper::ParseMetaInt("99999999999999999999") == 0);
+        TEST_CHECK(IcyMetadataStripper::ParseMetaInt("2000000") == 0);
+
+        std::string audio;
+        for (int i = 0; i < 350; ++i) audio.push_back(static_cast<char>(i % 251));
+        const std::string wire = audio.substr(0, 100) + icy_packet("StreamTitle='One';") +
+                                 audio.substr(100, 100) + std::string(1, '\0') +
+                                 audio.substr(200, 100) + icy_packet("StreamTitle='Two - \xC3\xA9';StreamUrl='';") +
+                                 audio.substr(300);
+        for (std::size_t chunk : {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{7}, std::size_t{16},
+                                  std::size_t{99}, std::size_t{100}, std::size_t{101}, std::size_t{4096}}) {
+            IcyMetadataStripper icy;
+            icy.Reset(100);
+            std::string out;
+            std::vector<std::string> blocks;
+            for (std::size_t pos = 0; pos < wire.size(); pos += chunk) {
+                const std::size_t n = std::min(chunk, wire.size() - pos);
+                TEST_CHECK(icy.Feed(
+                    reinterpret_cast<const std::uint8_t*>(wire.data() + pos), n,
+                    [&](const std::uint8_t* d, std::size_t k) {
+                        out.append(reinterpret_cast<const char*>(d), k);
+                        return true;
+                    },
+                    [&](const std::string& b) { blocks.push_back(b); }));
+            }
+            TEST_CHECK(out == audio);
+            TEST_CHECK(blocks.size() == 2);
+            TEST_CHECK(blocks.size() == 2 && blocks[0] == "StreamTitle='One';");
+            TEST_CHECK(blocks.size() == 2 && blocks[1] == "StreamTitle='Two - \xC3\xA9';StreamUrl='';");
+        }
+
+        IcyMetadataStripper plain;
+        plain.Reset(0);
+        std::string out;
+        TEST_CHECK(plain.Feed(
+            reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size(),
+            [&](const std::uint8_t* d, std::size_t k) {
+                out.append(reinterpret_cast<const char*>(d), k);
+                return true;
+            },
+            [&](const std::string&) { TEST_CHECK(false); }));
+        TEST_CHECK(out == wire);
+    }
+
+    // Loopback live radio (16 kHz mono WAV, 32000 bytes/s, sent in real time).
+    // /stream sends inline titles every 8000 audio bytes: "Artist - First" for the first 3 s of audio, then
+    // "Artist - Second". /legacy ignores Icy-MetaData on the first connection (the transcoder) and answers
+    // later ones (title polls) with a short ICY body.
+    const std::string wav = BuildTestWavBytes(16000, 60000);
+    const std::size_t kMetaInt = 8000;
+    const std::size_t kSecondTitleAt = 96000;
+    asio::io_context io;
+    asio::ip::tcp::acceptor acceptor(io, asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+    const unsigned short port = acceptor.local_endpoint().port();
+    const std::string base = "http://127.0.0.1:" + std::to_string(port);
+    std::atomic<bool> stop_srv{false};
+    std::atomic<int> stream_icy_gets{0};
+    std::atomic<int> legacy_icy_gets{0};
+    std::atomic<int> flaky_icy_gets{0};
+    std::atomic<bool> flaky_online{false};
+    std::mutex workers_mtx;
+    std::vector<std::thread> workers;
+    std::thread srv_thread([&]() {
+        while (!stop_srv.load()) {
+            asio::error_code ec;
+            acceptor.non_blocking(true, ec);
+            auto sock = std::make_shared<asio::ip::tcp::socket>(io);
+            acceptor.accept(*sock, ec);
+            if (ec == asio::error::would_block || ec == asio::error::try_again) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            if (ec) break;
+            ConfigureTestSocketTimeouts(*sock);
+            std::lock_guard<std::mutex> wlk(workers_mtx);
+            workers.emplace_back([sock, &wav, &stop_srv, &stream_icy_gets, &legacy_icy_gets, &flaky_icy_gets,
+                                  &flaky_online, &icy_packet, kMetaInt, kSecondTitleAt]() {
+                asio::error_code rec;
+                asio::streambuf sbuf;
+                asio::read_until(*sock, sbuf, "\r\n\r\n", rec);
+                if (rec) return;
+                std::string req{asio::buffers_begin(sbuf.data()), asio::buffers_end(sbuf.data())};
+                std::string lower = req;
+                std::transform(lower.begin(), lower.end(), lower.begin(),
+                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                const bool is_head = lower.rfind("head ", 0) == 0;
+                const bool has_range = lower.find("\r\nrange:") != std::string::npos;
+                const bool wants_icy = lower.find("\r\nicy-metadata: 1") != std::string::npos;
+                const bool legacy = lower.find(" /legacy") != std::string::npos;
+                asio::error_code wec;
+                if (lower.find(" /probe/") != std::string::npos) {
+                    const std::string mp3_bytes = "\xFF\xFB\x90\x64" + std::string(60, '\0');
+                    std::string resp;
+                    if (lower.find("/probe/radio.mp3") != std::string::npos) {
+                        resp = is_head ? "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                       : "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nicy-name: Probe FM\r\nicy-br: 128\r\nConnection: close\r\n\r\n" + mp3_bytes;
+                    } else if (lower.find("/probe/quiet.mp3") != std::string::npos) {
+                        if (is_head) return;
+                        resp = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nicy-br: 64\r\nConnection: close\r\n\r\n" + mp3_bytes;
+                    } else if (lower.find("/probe/song.mp3") != std::string::npos) {
+                        resp = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 64\r\nConnection: close\r\n\r\n";
+                        if (!is_head) resp += mp3_bytes;
+                    } else {
+                        resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    }
+                    asio::write(*sock, asio::buffer(resp), wec);
+                    return;
+                }
+                if (is_head || has_range) {
+                    std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nConnection: close\r\n\r\n";
+                    if (!is_head) resp += wav.substr(0, 2048);
+                    asio::write(*sock, asio::buffer(resp), wec);
+                    return;
+                }
+                if (lower.find(" /flaky") != std::string::npos) {
+                    // Stream connections reset while offline; once online, a title comes before any decodable audio.
+                    if (!wants_icy) return;
+                    flaky_icy_gets.fetch_add(1);
+                    if (!flaky_online.load()) {
+                        asio::error_code lec;
+                        sock->set_option(asio::socket_base::linger(true, 0), lec);
+                        sock->close(lec);
+                        return;
+                    }
+                    const std::size_t kSmallMetaInt = 64;
+                    std::string head =
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nicy-name: Flaky FM\r\nicy-metaint: 64\r\n"
+                        "Connection: close\r\n\r\n" + wav.substr(0, kSmallMetaInt) + icy_packet("StreamTitle='Back - Again';");
+                    asio::write(*sock, asio::buffer(head), wec);
+                    if (wec) return;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                    std::size_t apos = kSmallMetaInt;
+                    while (apos < wav.size() && !stop_srv.load()) {
+                        std::string chunk;
+                        for (int i = 0; i < 100 && apos < wav.size(); ++i) {
+                            const std::size_t n = std::min<std::size_t>(kSmallMetaInt, wav.size() - apos);
+                            chunk.append(wav.data() + apos, n);
+                            apos += n;
+                            if (n == kSmallMetaInt) chunk.push_back('\0');
+                        }
+                        asio::write(*sock, asio::buffer(chunk), wec);
+                        if (wec) return;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    }
+                    return;
+                }
+                bool inline_titles = false;
+                if (legacy) {
+                    const int n = wants_icy ? legacy_icy_gets.fetch_add(1) + 1 : 0;
+                    if (n >= 2) {
+                        std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nicy-metaint: 16000\r\nConnection: close\r\n\r\n" +
+                                           std::string(16000, '\0') + icy_packet("StreamTitle='Legacy - Song';");
+                        asio::write(*sock, asio::buffer(resp), wec);
+                        return;
+                    }
+                } else if (wants_icy) {
+                    stream_icy_gets.fetch_add(1);
+                    inline_titles = true;
+                }
+                std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nicy-name: Inline FM\r\n";
+                if (inline_titles) resp += "icy-metaint: " + std::to_string(kMetaInt) + "\r\n";
+                resp += "Connection: close\r\n\r\n";
+                asio::write(*sock, asio::buffer(resp), wec);
+                if (wec) return;
+                std::size_t apos = 0;
+                std::size_t since_meta = 0;
+                while (apos < wav.size() && !stop_srv.load()) {
+                    std::string chunk;
+                    std::size_t take = std::min<std::size_t>(6400, wav.size() - apos);
+                    while (take > 0) {
+                        const std::size_t n = inline_titles ? std::min(take, kMetaInt - since_meta) : take;
+                        chunk.append(wav.data() + apos, n);
+                        apos += n;
+                        take -= n;
+                        if (!inline_titles) continue;
+                        since_meta += n;
+                        if (since_meta == kMetaInt) {
+                            chunk += icy_packet(apos < kSecondTitleAt ? "StreamTitle='Artist - First';"
+                                                                      : "StreamTitle='Artist - Second';");
+                            since_meta = 0;
+                        }
+                    }
+                    asio::write(*sock, asio::buffer(chunk), wec);
+                    if (wec) return;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+            });
+        }
+    });
+
+    PluginConfig cfg;
+    cfg.bind_ip = "127.0.0.1";
+    cfg.public_ip = "127.0.0.1";
+    cfg.http_port = "0";
+    cfg.auto_download_extractor = false;
+    cfg.allow_private_network_urls = true;
+    cfg.transcoder_burst_ms = 2000;
+    cfg.live_title_poll_seconds = 30;
+    auto wait_until = [](AudioEngine& engine, int seconds, const std::function<bool()>& done) {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        while (std::chrono::steady_clock::now() < dl) {
+            engine.Tick();
+            if (done()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        return done();
+    };
+
+    MockPlatformHost host;
+    host.players = {{1, {0.0f, 0.0f, 0.0f}, 0, 0}};
+    host.player_names = {{1, "Alice"}};
+    AudioEngine engine(host, cfg);
+    TEST_CHECK(engine.Initialize());
+    auto titles_of = [&](ChannelId cid) {
+        std::vector<std::string> out;
+        std::lock_guard<std::mutex> lk(host.mtx);
+        for (const auto& e : host.channel_live_title_events) {
+            if (e.channel_id == cid) out.push_back(e.title);
+        }
+        return out;
+    };
+
+    TEST_PHASE("1. A live radio's titles come from its own stream, the next one when its song is heard, with no poll");
+    {
+        const ChannelId ch = engine.CreateChannel("Radio", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        TEST_CHECK(ch != INVALID_CHANNEL_ID);
+        TEST_CHECK(engine.JoinChannel(1, ch));
+        TEST_CHECK(engine.PlayChannel(ch, base + "/stream"));
+        TEST_CHECK(wait_until(engine, 10, [&]() { return engine.GetChannelState(ch) == StreamState::Playing; }));
+        TEST_CHECK(wait_until(engine, 5, [&]() { return !titles_of(ch).empty(); }));
+        const auto t_first = std::chrono::steady_clock::now();
+        {
+            const auto titles = titles_of(ch);
+            TEST_CHECK(titles.size() == 1 && titles[0] == "Artist - First");
+        }
+        TEST_CHECK(wait_until(engine, 20, [&]() { return titles_of(ch).size() >= 2; }));
+        const auto gap_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_first).count();
+        std::cout << "[INFO] second inline title after " << gap_ms << " ms\n";
+        TEST_CHECK(gap_ms >= 6000);
+        TEST_CHECK(gap_ms <= 14000);
+        wait_until(engine, 5, []() { return false; });
+        {
+            const auto titles = titles_of(ch);
+            TEST_CHECK(titles.size() == 2 && titles[1] == "Artist - Second");
+        }
+        TEST_CHECK(stream_icy_gets.load() == 1);
+        TEST_CHECK(engine.StopChannel(ch));
+    }
+
+    TEST_PHASE("2. A radio that sends no inline titles is still polled after the grace time");
+    {
+        const ChannelId ch = engine.CreateChannel("Legacy", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        TEST_CHECK(ch != INVALID_CHANNEL_ID);
+        TEST_CHECK(engine.JoinChannel(1, ch));
+        const auto t_play = std::chrono::steady_clock::now();
+        TEST_CHECK(engine.PlayChannel(ch, base + "/legacy"));
+        TEST_CHECK(wait_until(engine, 25, [&]() { return !titles_of(ch).empty(); }));
+        const auto wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_play).count();
+        std::cout << "[INFO] polled title after " << wait_ms << " ms\n";
+        TEST_CHECK(wait_ms >= 9000);
+        {
+            const auto titles = titles_of(ch);
+            TEST_CHECK(titles.size() == 1 && titles[0] == "Legacy - Song");
+        }
+        TEST_CHECK(legacy_icy_gets.load() >= 2);
+        TEST_CHECK(engine.GetChannelState(ch) == StreamState::Playing);
+        TEST_CHECK(engine.StopChannel(ch));
+    }
+
+    TEST_PHASE("3. A link ending in .mp3 is a live radio when the server answers with icy-* headers");
+    {
+        BinaryManager bm(cfg);
+        MetadataCache mc(16, 60);
+        StreamResolver resolver(cfg, bm, mc);
+
+        ResolveResult radio = resolver.Resolve(base + "/probe/radio.mp3");
+        TEST_CHECK(radio.success);
+        TEST_CHECK(radio.metadata.is_live);
+        TEST_CHECK(radio.metadata.title == "Probe FM" && !radio.metadata.title_is_placeholder);
+
+        ResolveResult quiet = resolver.Resolve(base + "/probe/quiet.mp3");
+        TEST_CHECK(quiet.success);
+        TEST_CHECK(quiet.metadata.is_live);
+        TEST_CHECK(quiet.metadata.title == "quiet" && quiet.metadata.title_is_placeholder);
+
+        ResolveResult song = resolver.Resolve(base + "/probe/song.mp3");
+        TEST_CHECK(song.success);
+        TEST_CHECK(!song.metadata.is_live);
+        TEST_CHECK(song.metadata.title == "song" && song.metadata.title_is_placeholder);
+
+        ResolveResult down = resolver.Resolve(base + "/probe/down.mp3");
+        TEST_CHECK(down.success);
+        TEST_CHECK(!down.metadata.is_live);
+        TEST_CHECK(down.metadata.title == "down");
+    }
+
+    TEST_PHASE("4. After a reconnection, a title read before the first audio comes after the track start");
+    {
+        const ChannelId ch = engine.CreateChannel("Flaky", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        TEST_CHECK(ch != INVALID_CHANNEL_ID);
+        TEST_CHECK(engine.JoinChannel(1, ch));
+        TEST_CHECK(engine.PlayChannel(ch, base + "/flaky"));
+        TEST_CHECK(wait_until(engine, 25, [&]() {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            return !host.channel_reconnect_events.empty();
+        }));
+        TEST_CHECK(titles_of(ch).empty());
+        flaky_online.store(true);
+        TEST_CHECK(wait_until(engine, 25, [&]() { return !titles_of(ch).empty(); }));
+        TEST_CHECK(engine.GetChannelState(ch) == StreamState::Playing);
+        {
+            const auto titles = titles_of(ch);
+            TEST_CHECK(titles.size() == 1 && titles[0] == "Back - Again");
+            std::lock_guard<std::mutex> lk(host.mtx);
+            const auto& names = host.callback_names;
+            const auto last_start = std::find(names.rbegin(), names.rend(), "OnAudioStreamChannelTrackStart");
+            const auto last_title = std::find(names.rbegin(), names.rend(), "OnAudioStreamChannelLiveTitleChange");
+            TEST_CHECK(last_start != names.rend() && last_title != names.rend());
+            TEST_CHECK(last_title < last_start);
+        }
+        TEST_CHECK(flaky_icy_gets.load() >= 2);
+        TEST_CHECK(engine.StopChannel(ch));
+    }
+
+    engine.Shutdown();
+    stop_srv.store(true);
+    if (srv_thread.joinable()) srv_thread.join();
+    {
+        std::lock_guard<std::mutex> wlk(workers_mtx);
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+    }
+    std::cout << "[PASS] TestRound79InlineIcyTitles\n";
+}
+
 int main(int argc, char** argv) {
     int child_exit_code = 0;
     if (TryHandleChildMode(argc, argv, child_exit_code)) {
@@ -17628,6 +18380,8 @@ int main(int argc, char** argv) {
     RUN_TEST(TestRound74LocalFilePullBuffer);
     RUN_TEST(TestRound75AudioDisplayNames);
     RUN_TEST(TestRound77HttpPortList);
+    RUN_TEST(TestRound78ChannelReconnect);
+    RUN_TEST(TestRound79InlineIcyTitles);
     g_tests_done.store(true, std::memory_order_release);
     if (watchdog_thread.joinable()) watchdog_thread.join();
     std::cout << "All core unit tests passed!\n";

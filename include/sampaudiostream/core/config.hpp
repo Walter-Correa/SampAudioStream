@@ -23,6 +23,8 @@ struct PluginConfig {
     std::uint32_t max_queue_per_channel{50};
     std::uint32_t max_channels{100};
     std::uint32_t channel_restore_grace_seconds{300};
+    // How long a channel keeps retrying its track after a network failure (0 = stop at the first failure).
+    std::uint32_t channel_reconnect_seconds{600};
     std::uint32_t max_search_results{10};
     std::uint32_t mp3_bitrate_kbps{128};
     std::uint32_t mp3_sample_rate{48000};

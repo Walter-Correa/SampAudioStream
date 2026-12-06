@@ -269,7 +269,7 @@ std::string SanitizeWarningLineForLog(const std::string& raw_line) {
         out.pop_back();
     }
     if (out.size() > 200) {
-        out.resize(200);
+        out = TruncateUtf8Bytes(out, 200);
     }
     return out;
 }
@@ -312,7 +312,7 @@ std::string SummarizeBrowserCookieFailure(const std::string& stderr_text) {
     }
     std::string brief = SanitizeWarningLineForLog(stderr_text);
     if (brief.size() > 120) {
-        brief.resize(120);
+        brief = TruncateUtf8Bytes(brief, 120);
     }
     return brief;
 }
@@ -921,6 +921,33 @@ StreamResolver::StreamResolver(const PluginConfig& config, BinaryManager& binari
 
 std::string StreamResolver::ScrubCookieValues(const std::string& text) {
     return ScrubCookieValuesImpl(text);
+}
+
+std::string StreamResolver::SummarizeExtractorError(const std::string& stderr_text) {
+    // yt-dlp prints its retry warnings before the final "ERROR:" line, so the start of stderr
+    // rarely holds the reason. Prefer the last ERROR line, then the last other line, then the first.
+    std::string error_line;
+    std::string other_line;
+    std::string first_line;
+    std::size_t start = 0;
+    while (start < stderr_text.size()) {
+        std::size_t end = stderr_text.find('\n', start);
+        if (end == std::string::npos) end = stderr_text.size();
+        std::string line = stderr_text.substr(start, end - start);
+        start = end + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        std::size_t lead = line.find_first_not_of(" \t");
+        if (lead == std::string::npos) continue;
+        line.erase(0, lead);
+        if (first_line.empty()) first_line = line;
+        if (line.rfind("ERROR:", 0) == 0) {
+            error_line = line;
+        } else if (line.rfind("WARNING:", 0) != 0 && line.rfind("[debug]", 0) != 0) {
+            other_line = line;
+        }
+    }
+    const std::string& pick = !error_line.empty() ? error_line : (!other_line.empty() ? other_line : first_line);
+    return SanitizeWarningLineForLog(pick);
 }
 
 bool StreamResolver::IsYouTubeAuthChallenge(const std::string& stderr_text, bool* out_is_age_restricted) {
@@ -1714,9 +1741,18 @@ bool StreamResolver::ProbeDirectHttpAudio(
     std::string& out_content_type,
     bool& out_security_blocked,
     std::string& out_station_name_utf8,
-    const std::atomic<bool>* cancel_flag) const {
+    const std::atomic<bool>* cancel_flag,
+    bool* out_icy_headers) const {
     out_security_blocked = false;
     out_station_name_utf8.clear();
+    if (out_icy_headers) *out_icy_headers = false;
+    // Shoutcast and Icecast send icy-* headers (icy-name, icy-br...) on every response; file hosts never do.
+    auto has_icy_headers = [](const HttpClient::HeaderMap& headers) {
+        for (const auto& kv : headers) {
+            if (kv.first.size() > 4 && ToLower(kv.first.substr(0, 4)) == "icy-") return true;
+        }
+        return false;
+    };
     auto resp = HttpClient::Head(url, {}, 4000, cancel_flag);
     if (resp.error == "URL not allowed") {
         out_security_blocked = true;
@@ -1728,6 +1764,7 @@ bool StreamResolver::ProbeDirectHttpAudio(
         if (IsAudioContentType(ct)) {
             out_station_name_utf8 = CleanIcyStationNameUtf8(
                 HttpClient::FindHeaderIgnoreCase(resp.headers, "icy-name"));
+            if (out_icy_headers) *out_icy_headers = has_icy_headers(resp.headers);
             return true;
         }
     }
@@ -1737,6 +1774,7 @@ bool StreamResolver::ProbeDirectHttpAudio(
     int get_status = 0;
     std::string get_ct;
     std::string get_station_name;
+    bool get_icy_headers = false;
     std::string sample_bytes;
     std::string probe_err;
 
@@ -1759,6 +1797,7 @@ bool StreamResolver::ProbeDirectHttpAudio(
             if (st >= 200 && st < 300) {
                 get_station_name = CleanIcyStationNameUtf8(
                     HttpClient::FindHeaderIgnoreCase(resp_headers, "icy-name"));
+                get_icy_headers = has_icy_headers(resp_headers);
             }
         },
         4000);
@@ -1771,6 +1810,7 @@ bool StreamResolver::ProbeDirectHttpAudio(
         out_content_type = get_ct;
         if (IsAudioContentType(get_ct) || HasAudioStreamMagic(sample_bytes)) {
             out_station_name_utf8 = std::move(get_station_name);
+            if (out_icy_headers) *out_icy_headers = get_icy_headers;
             return true;
         }
     }
@@ -1906,15 +1946,39 @@ ResolveResult StreamResolver::ResolveUncached(const std::string& url_or_query, c
             bool security_blocked = false;
 
             if (!looks_playlist && IsKnownDirectAudioExtension(url_or_query)) {
+                // Radio mounts often end in .mp3 too ("/stream.mp3"): the reply's icy-* headers tell them apart.
+                // When the probe fails the link is kept as a file, as before.
+                std::string ext_ct;
+                std::string ext_station_name;
+                bool ext_blocked = false;
+                bool ext_icy_headers = false;
+                const bool ext_probed = ProbeDirectHttpAudio(
+                    url_or_query, ext_ct, ext_blocked, ext_station_name, cancel_flag, &ext_icy_headers);
+                if (ext_blocked) {
+                    res.error = ErrorCode::InvalidUrl;
+                    res.error_message = "URL not allowed";
+                    return res;
+                }
+                if (IsCancelled(cancel_flag)) {
+                    res.error = ErrorCode::ExtractionFailed;
+                    res.error_message = "Cancelled";
+                    return res;
+                }
+                const bool ext_live = ext_probed && ext_icy_headers;
                 const std::string file_title = ExtractUrlFileNameTitle(url_or_query);
                 res.success = true;
                 res.source_type = SourceType::DirectAudio;
                 res.metadata.original_url = url_or_query;
                 res.metadata.direct_media_url = url_or_query;
                 res.metadata.extractor_name = "direct";
-                res.metadata.title = file_title.empty() ? "Direct Audio Stream" : file_title;
-                res.metadata.title_is_placeholder = true;
-                res.metadata.is_live = false;
+                if (ext_live && !ext_station_name.empty()) {
+                    res.metadata.title = ext_station_name;
+                    res.metadata.title_is_placeholder = false;
+                } else {
+                    res.metadata.title = file_title.empty() ? "Direct Audio Stream" : file_title;
+                    res.metadata.title_is_placeholder = true;
+                }
+                res.metadata.is_live = ext_live;
                 cache_.PutTrack(url_or_query, res.metadata);
                 return res;
             }
@@ -2044,8 +2108,8 @@ ResolveResult StreamResolver::ResolveUncached(const std::string& url_or_query, c
                 : "YouTube requires sign-in on this server; see the server log";
         } else {
             res.error = ErrorCode::ExtractionFailed;
-            const std::string safe_err = ScrubCookieValues(stderr_data);
-            res.error_message = safe_err.empty() ? "yt-dlp execution failed" : safe_err.substr(0, 256);
+            const std::string safe_err = SummarizeExtractorError(stderr_data);
+            res.error_message = safe_err.empty() ? "yt-dlp execution failed" : safe_err;
         }
         return res;
     }
@@ -2246,8 +2310,8 @@ SearchExecutionResult StreamResolver::SearchUncached(
                 : "YouTube requires sign-in on this server; see the server log";
         } else {
             res.error = ErrorCode::SearchFailed;
-            const std::string safe_err = ScrubCookieValues(stderr_data);
-            res.error_message = safe_err.empty() ? "Search subprocess failed" : safe_err.substr(0, 256);
+            const std::string safe_err = SummarizeExtractorError(stderr_data);
+            res.error_message = safe_err.empty() ? "Search subprocess failed" : safe_err;
         }
         return res;
     }
@@ -2375,8 +2439,8 @@ PlaylistExtractionResult StreamResolver::ExtractPlaylist(
                 : "YouTube requires sign-in on this server; see the server log";
         } else {
             res.error = ErrorCode::ExtractionFailed;
-            const std::string safe_err = ScrubCookieValues(stderr_data);
-            res.error_message = safe_err.empty() ? "Playlist extraction failed" : safe_err.substr(0, 256);
+            const std::string safe_err = SummarizeExtractorError(stderr_data);
+            res.error_message = safe_err.empty() ? "Playlist extraction failed" : safe_err;
         }
         return res;
     }

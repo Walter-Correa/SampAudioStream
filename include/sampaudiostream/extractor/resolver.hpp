@@ -94,6 +94,7 @@ public:
     static bool IsKnownPlatformUrl(const std::string& url);
     static bool IsYouTubeAuthChallenge(const std::string& stderr_text, bool* out_is_age_restricted = nullptr);
     static std::string ScrubCookieValues(const std::string& text);
+    static std::string SummarizeExtractorError(const std::string& stderr_text);
     static std::string ParsePlaylistFirstStreamUrl(const std::string& body, const std::string& base_url = "");
     static constexpr std::uint32_t kYtDlpCacheDefaultMaxAgeDays = 7;
     static constexpr std::uint64_t kYtDlpCacheMaxTotalBytes = 64ULL * 1024ULL * 1024ULL;
@@ -268,7 +269,8 @@ private:
         std::string& out_content_type,
         bool& out_security_blocked,
         std::string& out_station_name_utf8,
-        const std::atomic<bool>* cancel_flag = nullptr) const;
+        const std::atomic<bool>* cancel_flag = nullptr,
+        bool* out_icy_headers = nullptr) const;
     bool InspectYtDlpWarnings(const std::string& stderr_text, std::string& out_first_challenge_line) const;
     void MaybeWarnJsChallengeRateLimited() const;
     bool IsCancelled(const std::atomic<bool>* cancel_flag) const;

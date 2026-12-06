@@ -32,6 +32,8 @@
 
 namespace sampaudiostream {
 
+struct TranscoderConfig;
+
 struct StreamRunState {
     std::atomic<bool> cancel_flag{false};
     std::uint64_t start_offset_ms{0};
@@ -43,6 +45,8 @@ struct LiveTitlePollState {
     std::int32_t consecutive_no_metadata{0};
     std::string last_received_title;
     std::chrono::steady_clock::time_point next_poll_at{};
+    bool inline_metadata{false};                              // The transcoder reads the titles from the stream itself
+    std::chrono::steady_clock::time_point inline_grace_until{}; // No poll before this while the transcoder connects
 };
 
 struct ActiveStreamSession {
@@ -222,6 +226,26 @@ struct SyncChannel {
     std::int32_t resume_offset_seconds{0};
     std::chrono::steady_clock::time_point idle_since{};
     std::shared_ptr<std::atomic<bool>> playlist_cancel{std::make_shared<std::atomic<bool>>(false)};
+    // Reconnection after a network failure: the entry being retried, when its retry window started,
+    // how many retries were scheduled and when the next one is due (empty while not waiting).
+    std::string reconnect_url;
+    std::chrono::steady_clock::time_point reconnect_started{};
+    std::int32_t reconnect_attempts{0};
+    bool reconnect_live{false};
+    std::chrono::steady_clock::time_point reconnect_due{};
+    // A retry stays in Buffering until its first audio arrives; only then do listeners hear it and
+    // scripts get OnAudioStreamChannelTrackStart (saved here), so failed retries stay invisible.
+    bool reconnect_start_pending{false};
+    std::string reconnect_start_title;
+    std::string reconnect_start_artist;
+    std::int32_t reconnect_start_duration{0};
+    std::string reconnect_start_url;
+    std::int32_t reconnect_label_index{-1};
+    std::string reconnect_label_pawn;
+    // A live title read from the stream before that first audio waits here (Pawn text) and goes out
+    // right after OnAudioStreamChannelTrackStart.
+    bool reconnect_live_title_pending{false};
+    std::string reconnect_live_title_pawn;
 
     // Persistence & boot restore tracking
     bool persistent{true};
@@ -485,6 +509,10 @@ public:
         FlushDirtyChannels(sync_all, bypass_debounce);
     }
 
+    // True for failures caused by the network (DNS, timeouts, refused or dropped connections), which a
+    // channel retries; false for anything retrying cannot fix (bad links, HTTP errors, formats).
+    static bool IsTransientNetworkFailure(ErrorCode code, const std::string& message);
+
     // LAN interface discovery & per-player host IP resolution (exposed for unit tests)
     static std::vector<LocalIpv4Interface> DiscoverLocalIpv4Interfaces(const std::string& bind_ip = "");
     static std::string ResolveEndpointHostIp(
@@ -520,6 +548,15 @@ private:
         const std::shared_ptr<ChannelRunState>& run,
         ErrorCode err_code,
         const std::string& err_msg);
+    bool TryScheduleChannelReconnectLocked(
+        const std::shared_ptr<SyncChannel>& channel,
+        ErrorCode err_code,
+        const std::string& err_msg,
+        std::vector<PlayerAudioCommand>& out_cmds,
+        std::int32_t& out_attempt,
+        std::int32_t& out_wait_ms,
+        std::int32_t& out_gave_up_after_seconds);
+    void ProcessChannelReconnects(std::chrono::steady_clock::time_point now);
     std::array<AudioSourcePriority, 3> ParsePriorityOrder() const;
     bool ShouldUseDirectPassthrough(const ActiveStreamSession& session) const;
     std::string BuildSessionPlayUrlLocked(const ActiveStreamSession& session, PlayerId player_id) const;
@@ -550,6 +587,16 @@ private:
         const std::shared_ptr<ChannelRunState>& run_snapshot,
         const std::string& url,
         const HttpClient::HeaderMap& headers);
+    // Inline ICY metadata read by the transcoder (called on transcoder threads; they post to the main thread).
+    void AttachInlineTitleCallbacks(
+        TranscoderConfig& tcfg,
+        const std::shared_ptr<ActiveStreamSession>& session,
+        const std::shared_ptr<StreamRunState>& run,
+        const TrackMetadata& meta);
+    void AttachInlineTitleCallbacks(
+        TranscoderConfig& tcfg,
+        const std::shared_ptr<SyncChannel>& channel,
+        const std::shared_ptr<ChannelRunState>& run);
     void DispatchAudioCallback(const std::string& name, std::vector<CallbackArg> args);
     void DispatchProcessingNotification(PlayerId player_id, StreamId stream_id, const std::string& original_url, bool from_cache);
     bool RefreshActiveSessionSpatialLocked(
@@ -696,6 +743,7 @@ private:
     std::atomic<bool> lifecycle_stopping_{false};
     bool gamemode_loaded_{false};
     bool has_dirty_channels_{false};
+    bool has_channel_reconnects_{false};
     bool pending_restore_notifications_{false};
     std::vector<ChannelId> pending_restored_channel_ids_;
     std::mutex persist_io_mutex_;

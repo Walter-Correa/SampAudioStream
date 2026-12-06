@@ -845,7 +845,14 @@ bool PerformRawHttpIcyRequest(
         }
 
         if (header_end == std::string::npos) {
-            out_error = "Malformed HTTP/ICY response header";
+            // A dropped connection is a network failure (channels retry it), not a bad reply.
+            if (ec && ec != asio::error::eof) {
+                out_error = "HTTP/ICY response header: " + DescribeSystemError(ec);
+            } else if (ec && hdr_buf.empty()) {
+                out_error = "Server returned nothing";
+            } else {
+                out_error = "Malformed HTTP/ICY response header";
+            }
             return false;
         }
 

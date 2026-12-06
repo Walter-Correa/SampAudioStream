@@ -1,6 +1,6 @@
 # Complete API Reference
 
-Exhaustive technical reference for **`SampAudioStream.inc`** (`v2.4.0`), covering all **91 `SA_*` natives**, **2 hooked standard natives**, **20 callbacks**, **6 enums**, and constants.
+Exhaustive technical reference for **`SampAudioStream.inc`** (`v2.5.0`), covering all **91 `SA_*` natives**, **2 hooked standard natives**, **21 callbacks**, **6 enums**, and constants.
 
 ---
 
@@ -919,7 +919,23 @@ Fired when `channelid`'s current track finishes naturally, its queue is empty, a
 ```pawn
 forward OnAudioStreamChannelError(channelid, E_SA_ERROR_CODE:error_code, const error_message[]);
 ```
-Fired when a track on `channelid` fails to resolve or transcode (or when a restored channel cannot resume playback because `SA_ERR_EXTRACTOR_NOT_READY`), and when 5 consecutive failures automatically stop the channel (`SA_ERR_INTERNAL_ERROR`).
+Fired when a track on `channelid` fails to resolve or transcode (or when a restored channel cannot resume playback because `SA_ERR_EXTRACTOR_NOT_READY`), and when 5 consecutive failures automatically stop the channel (`SA_ERR_INTERNAL_ERROR`). Network failures (DNS, timeouts, refused or dropped connections) are first retried (`OnAudioStreamChannelReconnecting`), so for them this callback fires only once the retry window (`channels.reconnect_seconds`) ends without the track coming back.
+
+### `OnAudioStreamChannelReconnecting`
+```pawn
+forward OnAudioStreamChannelReconnecting(channelid, attempt, wait_ms, E_SA_ERROR_CODE:error_code, const error_message[]);
+```
+Fired (`2.5.0`) when a track on `channelid` fails because of the network (DNS, timeouts, refused or dropped connections, including a live radio that drops mid-stream) and the channel will try the same track again in `wait_ms` (`5000`, `15000`, `30000`, then `60000` between later attempts; `attempt` counts from `1`). `error_code` / `error_message` describe the failure. While waiting the channel reports `SA_STATE_RECONNECTING`, its listeners stop hearing it and it uses no transcoder; skipping, stopping or playing another track works as usual and cancels the retry.
+
+A retry that fails again fires this callback again with the next `attempt`; nothing else fires, and listeners hear nothing. When the audio comes back, listeners are attached again and `OnAudioStreamChannelTrackStart` fires, which is how scripts know the channel recovered. The channel keeps retrying for `channels.reconnect_seconds` (`600` by default) from the first failure, or for at most `60` s when the failed track is finished (not live) and another entry would play after it; then the usual `OnAudioStreamChannelError` fires and the channel moves on or stops as before. Local `library://` files are never retried, and HTTP errors (such as `404`) or unavailable videos fail at once. Set `channels.reconnect_seconds` to `0` for the old behaviour.
+
+```pawn
+public OnAudioStreamChannelReconnecting(channelid, attempt, wait_ms, E_SA_ERROR_CODE:error_code, const error_message[])
+{
+    if (attempt == 1) printf("Channel %d lost its connection (%s); retrying.", channelid, error_message);
+    return 1;
+}
+```
 
 ### `OnAudioStreamChannelRestored`
 ```pawn
@@ -937,7 +953,7 @@ Fired on the main thread when a `SA_QueueChannelAudioStreamPlaylist` operation f
 ```pawn
 forward OnAudioStreamLiveTitleChange(playerid, streamid, const title[]);
 ```
-Fired when a live internet radio (Shoutcast/Icecast) played via `streamid` reports a new ICY `StreamTitle` (`playerid` is the owner for personal streams, or `INVALID_PLAYER_ID` / `65535` for global streams).
+Fired when a live internet radio (Shoutcast/Icecast) played via `streamid` reports a new ICY `StreamTitle` (`playerid` is the owner for personal streams, or `INVALID_PLAYER_ID` / `65535` for global streams). Timing and eligibility match `OnAudioStreamChannelLiveTitleChange`; streams created without on-screen stream text never fire it.
 
 ### `OnAudioStreamChannelLabelChange`
 ```pawn
@@ -954,7 +970,7 @@ Fired when a live internet radio (Shoutcast/Icecast) playing on synchronized cha
 **Live Radio Text Notes (both callbacks):**
 * **Separate metadata:** Live radio text is kept completely separate from the channel name and the track title/artist metadata, and never overwrites either.
 * **Eligible sources only:** Fires **only** for direct internet radios (Shoutcast/Icecast streams emitting ICY `StreamTitle`, including mount URLs ending in extensions like `.mp3`). Never fires for finite audio files, YouTube (including YouTube Live), other `yt-dlp` platforms, or `.m3u8` HLS streams.
-* **Update latency:** Title updates can arrive up to `audio.live_title_poll_seconds` (default `30s`) after the station switches songs.
+* **Update latency:** Since `2.5.0` the title is read from the radio's own stream and fires about `5` s after the new song reaches the listeners (the first title of a track fires as soon as it arrives). Radios that send no titles inside their stream are polled instead, so their updates can arrive up to `audio.live_title_poll_seconds` (default `30s`) after the station switches songs.
 * **Raw content:** `title` is the `StreamTitle` text sent by the station (control characters removed, truncated cleanly to 256 UTF-8 bytes). Many radios send `Artist - Title`, while some include station names, ads, or jingles; the plugin does **not** attempt to split artist/song/station because stations follow no uniform format. Your gamemode can ignore or rewrite undesirable strings using `SA_SetAudioStreamChannelLiveTitle` / `SA_SetAudioStreamLiveTitle`.
 
 ```pawn
@@ -980,9 +996,9 @@ public OnAudioStreamChannelLiveTitleChange(channelid, const title[])
 ### Constants
 ```pawn
 #define SAMPAUDIOSTREAM_VERSION_MAJOR  (2)
-#define SAMPAUDIOSTREAM_VERSION_MINOR  (4)
+#define SAMPAUDIOSTREAM_VERSION_MINOR  (5)
 #define SAMPAUDIOSTREAM_VERSION_PATCH  (0)
-#define SAMPAUDIOSTREAM_VERSION_STRING "2.4.0"
+#define SAMPAUDIOSTREAM_VERSION_STRING "2.5.0"
 
 #define INVALID_AUDIO_STREAM_ID  (-1)
 #define INVALID_AUDIO_CHANNEL_ID (-1)
@@ -1016,6 +1032,7 @@ public OnAudioStreamChannelLiveTitleChange(channelid, const title[])
 | `SA_STATE_FINISHED` (`6`) | Completed naturally |
 | `SA_STATE_ERROR` (`7`) | Terminated with an error |
 | `SA_STATE_SUSPENDED` (`8`) | Channel stopped by idle suspension, waiting for its next listener (`SA_SetAudioStreamChannelIdleSuspend`) |
+| `SA_STATE_RECONNECTING` (`9`) | Channel waiting to retry its track after a network failure (`OnAudioStreamChannelReconnecting`, `2.5.0`) |
 
 ### `E_SA_CHANNEL_DESTROY_MODE`
 | Value | Meaning |

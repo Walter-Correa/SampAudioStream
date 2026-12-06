@@ -3,8 +3,8 @@ name: Dependencies
 # Weekly check of pinned dependencies (see docs/maintenance.md).
 # - JS runtimes (Deno, QuickJS-ng) and platform SDKs (open.mp, SA-MP, cmake/sdk-pins.txt): opens one
 #   pull request with the new pins (runtime URLs and SHA-256 hashes recomputed). When the change must
-#   reach servers it is labelled "needs release" and carries the changelog line (and the version bump
-#   when the current version is already released). Then starts the Build workflow on that branch.
+#   reach servers it is labelled "needs release". It writes the changelog line under "### Unreleased"
+#   in README.md (the Release workflow picks the version). Then starts the Build workflow on that branch.
 # - Libraries in cmake/Dependencies.cmake: keeps one open issue listing newer upstream releases.
 # Requires: Settings > Actions > General > Workflow permissions >
 #           "Allow GitHub Actions to create and approve pull requests".

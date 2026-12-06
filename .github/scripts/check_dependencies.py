@@ -12,8 +12,7 @@
 Runtime and SDK changes go into one pull request, which also writes their changelog line in the
 "### Unreleased" section of README.md. The version number is chosen later, by the Release workflow.
 
-Outputs (GITHUB_OUTPUT when set): pr_needed, pr_branch, pr_title, needs_release,
-base_version,
+Outputs (GITHUB_OUTPUT when set): pr_needed, pr_branch, pr_title, needs_release, base_version,
 libraries_outdated.
 """
 import argparse
@@ -402,8 +401,8 @@ def main():
                      'Before merging: read the compare link, wait for the Build workflow started on this branch, and '
                      'test the component on the latest open.mp server. For local builds, delete `deps/open.mp-sdk` '
                      '(or `deps/samp-plugin-sdk`) and clone it again at the new commit.', '']
-    based = ('Generated from **SampAudioStream %s** (the version in the repository files, i.e. the latest '
-             'release); the version number of the next release is chosen when it is published.' % base)
+    based = ('Generated from **SampAudioStream %s** (the version in the repository files); the version '
+             'number of the next release is chosen when it is published.' % base)
     pr_report = '\n'.join([*notice, '', based, '', *sections]).strip()
 
     library_report = '\n'.join([

@@ -37,6 +37,15 @@ struct TranscoderConfig {
     std::uint64_t start_offset_ms{0};
     std::string base_dir;
     ReResolveCallback re_resolve_callback;
+
+    // Direct HTTP radios (not HLS): when icy_title_callback is set the request asks for inline ICY metadata.
+    // icy_stream_callback(inline_active, icy_name_header) runs on every successful connection;
+    // icy_title_callback(metadata_block) runs once per changed block: the first one at once, later ones when the
+    // audio before them has been decoded plus icy_title_delay_ms, so a new title shows when its song is heard.
+    // Both run on transcoder threads.
+    std::function<void(bool inline_active, const std::string& station_name)> icy_stream_callback;
+    std::function<void(const std::string& metadata_block)> icy_title_callback;
+    std::uint32_t icy_title_delay_ms{5000};
 };
 
 class AudioTranscoder {

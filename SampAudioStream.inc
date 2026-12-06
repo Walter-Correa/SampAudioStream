@@ -1,6 +1,6 @@
 /*
  * SampAudioStream - Universal Audio Streaming Plugin/Component for SA-MP & open.mp
- * Version: 2.4.0
+ * Version: 2.5.0
  * Repository: https://github.com/Walter-Correa/SampAudioStream
  * Documentation: docs/api-reference.md
  *
@@ -18,9 +18,9 @@
 #endif
 
 #define SAMPAUDIOSTREAM_VERSION_MAJOR  (2)
-#define SAMPAUDIOSTREAM_VERSION_MINOR  (4)
+#define SAMPAUDIOSTREAM_VERSION_MINOR  (5)
 #define SAMPAUDIOSTREAM_VERSION_PATCH  (0)
-#define SAMPAUDIOSTREAM_VERSION_STRING "2.4.0"
+#define SAMPAUDIOSTREAM_VERSION_STRING "2.5.0"
 
 // -----------------------------------------------------------------------------
 // Constants & Enums
@@ -61,7 +61,8 @@ enum E_SA_STREAM_STATE {
     SA_STATE_STOPPED = 5,
     SA_STATE_FINISHED = 6,
     SA_STATE_ERROR = 7,
-    SA_STATE_SUSPENDED = 8
+    SA_STATE_SUSPENDED = 8,
+    SA_STATE_RECONNECTING = 9
 };
 
 enum E_SA_CHANNEL_DESTROY_MODE {
@@ -237,6 +238,7 @@ forward OnAudioStreamChannelTrackWaiting(channelid, wait_ms);
 forward OnAudioStreamChannelTrackStart(channelid, const title[], const artist[], duration, const url[]);
 forward OnAudioStreamChannelQueueEnd(channelid);
 forward OnAudioStreamChannelError(channelid, E_SA_ERROR_CODE:error_code, const error_message[]);
+forward OnAudioStreamChannelReconnecting(channelid, attempt, wait_ms, E_SA_ERROR_CODE:error_code, const error_message[]);
 forward OnAudioStreamChannelRestored(channelid, const name[], const creator_name[]);
 forward OnAudioStreamChannelPlaylistQueued(channelid, added, E_SA_ERROR_CODE:error_code, const error_message[]);
 forward OnAudioStreamChannelLiveTitleChange(channelid, const title[]);

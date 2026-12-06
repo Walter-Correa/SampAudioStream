@@ -47,7 +47,8 @@ enum class StreamState : std::int32_t {
     Stopped = 5,
     Finished = 6,
     Error = 7,
-    Suspended = 8 // Reported to scripts only: idle channel waiting for a listener
+    Suspended = 8, // Reported to scripts only: idle channel waiting for a listener
+    Reconnecting = 9 // Channel waiting to retry its track after a network failure
 };
 
 enum class ChannelDestroyMode : std::int32_t {

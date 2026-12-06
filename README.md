@@ -150,13 +150,28 @@ ctest --test-dir build -R core_tests --output-on-failure
 <summary>Show the version history</summary>
 
 ### Unreleased
+- **Automatic Reconnection**:
+  - When a channel's track fails because of the network (DNS, timeouts, refused or dropped connections, including a live radio dropping mid-stream), the channel waits and tries the same track again (`5`, `15`, `30`, then every `60` s) instead of failing at once, so radios and playlists come back by themselves when a server's connection returns.
+  - The new `OnAudioStreamChannelReconnecting(channelid, attempt, wait_ms, error_code, error_message[])` callback reports each wait, and the channel reads the new `SA_STATE_RECONNECTING` state. Listeners stop hearing the channel while it waits and are attached again when the audio returns; failed retries fire nothing else, and `OnAudioStreamChannelTrackStart` fires once the track is really back.
+  - Retries last up to the new `channels.reconnect_seconds` (`600` s by default; `0` keeps the old behaviour), or up to `60` s for a finished track with another entry after it, so playlists move on instead of stalling. Then `OnAudioStreamChannelError` fires and the channel moves on or stops as before. Local library files, HTTP errors (such as `404`) and unavailable videos are never retried.
+  - Behaviour change: network failures no longer fire `OnAudioStreamChannelError` right away; scripts that announce errors should also handle `OnAudioStreamChannelReconnecting`.
+- **Live Radio Titles From the Stream Itself**:
+  - A Shoutcast/Icecast radio's song title (ICY `StreamTitle`) is now read from the audio stream the plugin is already playing instead of a separate connection every `audio.live_title_poll_seconds`. A new title fires `OnAudioStreamChannelLiveTitleChange` / `OnAudioStreamLiveTitleChange` about `5` s after the new song reaches the listeners (it used to arrive anywhere from right away to well over `30` s later, since only 2 polls ran at a time for all radios), and the radio no longer sees an extra listener every `30` s.
+  - Radios that send no titles inside their stream are still polled as before, starting `10` s after the track starts; `audio.live_title_poll_seconds = 0` still turns live titles off.
+  - Radios that interleaved titles in their audio without being asked no longer have those bytes mixed into the sound.
+- **Radio Links Ending in `.mp3`**:
+  - A link ending in an audio extension (`.mp3`, `.ogg`, `.aac`...) used to be taken as a finite file without asking the server, so radio mounts such as `/stream.mp3` started with the file name as their title, were paced like a file, and on global streams were transcoded instead of going straight to the players. Such a link is now checked once when it is resolved (a `HEAD`, or a short ranged `GET` when the server refuses `HEAD`); when the server answers with Shoutcast/Icecast `icy-*` headers it plays as a live radio, like links without an extension, with the station name as the title from the start.
+  - Real files are unchanged, and a link whose check fails is still played as a file. Personal streams at `100` % volume still go straight to the player without the check.
+- **Demo Filterscript Updated to 2.5.0 (`FS_SampAudioStream_Demo.pwn`)**:
+  - `OnAudioStreamChannelReconnecting` tells a channel's listeners once that the connection was lost and is being retried, and logs every retry; channel states show "Reconnecting".
 - **Updated Libraries**:
   - nlohmann/json 3.12.0, asio 1.39.0, libogg 1.3.6, libopus 1.6.1, fdk-aac 3.0.0, `stb_vorbis` 1.25 (stricter checks on malformed Ogg files) and the latest `dr_libs` (`dr_flac`, `dr_wav` and `dr_mp3` fixes for malformed files).
 - **Fixes**:
   - open.mp reported the component as version 2.2.0; it now reports the real version.
+  - When yt-dlp failed, the error in the server log and in `OnAudioStreamChannelError` was the start of its output, usually retry warnings ("Retrying (1/3)..."), cut off before the real reason and split over several lines. It is now the final `ERROR:` line on a single line, with link parameters removed.
 - **Maintenance Automation** (repository only):
   - A weekly workflow opens pull requests for new Deno / QuickJS-ng releases (with recomputed download hashes) and new open.mp / SA-MP SDK commits, and keeps an issue listing newer library releases; each says whether a new release is needed. See [docs/maintenance.md](docs/maintenance.md).
-  - Changes waiting for a release are listed under "Unreleased" in this version history. The Release workflow asks for the version type (patch, minor or major), sets the version in every file, turns "Unreleased" into the new version and publishes it.
+  - Changes waiting for a release are listed under "Unreleased" in this version history, or under a version written by hand. The Release workflow asks how to pick the version (auto, the default, uses the version written by hand; patch, minor or major are for "Unreleased"), sets it in every file, dates the changelog with the release day and publishes it.
 
 ### 2.4.0 — 23/11/2026
 - **Channel and Track Descriptions**:

@@ -226,13 +226,14 @@ On **SA-MP**, these groups and keys live in `scriptfiles/SampAudioStream/config.
 | `audio.spatial_update_interval_ms` | `200` | `50..5000` ms radius/attachment tick interval |
 | `audio.player_priority_order` | `"personal,channel,global"` | Overlap arbitration order across scopes |
 | `audio.normalize_volume` | `false` | Optional track loudness equalization (`-16 dBFS` RMS target with `[-12, +9] dB` AGC gain and peak limiter at `0.98`). Applies only to server-transcoded/proxied streams (global, channel, live, and transcoded personal streams); direct passthrough streams are not normalized. Minimal CPU cost (one multiply and sum-of-squares per sample) |
-| `audio.live_title_poll_seconds` | `30` | `0` (disabled) or `10..300` s interval for polling Shoutcast/Icecast ICY `StreamTitle` updates on live radios. Each poll opens a short HTTP connection up to 64 KB (so the radio briefly sees one extra listener at that interval) |
+| `audio.live_title_poll_seconds` | `30` | `0` disables live radio titles; `10..300` s turns them on. Since `2.5.0` a Shoutcast/Icecast radio's ICY `StreamTitle` is read from the audio stream it is already playing, so a new title shows about `5` s after the new song reaches the listeners, with no extra connection. Only radios that send no titles inside their stream are polled at this interval, each poll opening a short HTTP connection up to 64 KB (so the radio briefly sees one extra listener) |
 | `audio.music_dir` | `"scriptfiles/SampAudioStream/music"` | Local server folder for depth-1 music folders and loose tracks playable via `library://` references *(created on startup if missing)* |
 | `audio.sound_dir` | `"scriptfiles/SampAudioStream/sound"` | Local server folder for short sound effects (alerts, notifications, jingles, UI and gameplay sounds such as achievements or a radio switching off) played with `SA_PlayAudioStreamSoundForPlayer`. Files (`.mp3`, `.ogg`, `.wav`, up to 5 MB, loose or in depth-1 subfolders) are sent to the player as they are, without transcoding, so they start immediately and use no transcoder slot; this folder is never listed in the music library *(created on startup if missing; keep it separate from `audio.music_dir`)* |
 | `audio.audio_file_label` | `"Audio File"` | Text shown after the file name in the client on-screen stream text for direct/local audio files played as personal or global sessions (e.g. `musicas.mp3 - Audio File`); extracted tracks show their platform (e.g. `YouTube`) and live radios their station name |
 | `channels.max_channels` | `100` | `1..1000` max simultaneous synchronized channels |
 | `channels.max_queue_per_channel` | `50` | `1..1000` max queued tracks per synchronized channel |
 | `channels.channel_restore_grace_seconds` | `300` | `0..3600` s grace window after boot for restored `OnDisconnect` channels (`0` = remove on boot) |
+| `channels.reconnect_seconds` | `600` | `0..3600` s a channel keeps retrying its track after a network failure (DNS, timeout, refused or dropped connection) before giving up with `OnAudioStreamChannelError`; a finished track with another entry after it waits at most `60` s before the channel moves on. `0` = no retries (the error fires at the first failure) |
 | `extractor.bin_dir` | `"scriptfiles/SampAudioStream/bin"` | Directory for `yt-dlp`, `qjs`, and extractor cache |
 | `extractor.auto_download` | `true` | Auto-download `yt-dlp` and `qjs` on startup |
 | `extractor.auto_update` | `true` | Background extractor updates on startup |
@@ -288,7 +289,8 @@ On **SA-MP**, these groups and keys live in `scriptfiles/SampAudioStream/config.
       {
           "max_channels": 100,
           "max_queue_per_channel": 50,
-          "channel_restore_grace_seconds": 300
+          "channel_restore_grace_seconds": 300,
+          "reconnect_seconds": 600
       },
       "extractor":
       {
@@ -357,7 +359,8 @@ On **SA-MP**, these groups and keys live in `scriptfiles/SampAudioStream/config.
           {
               "max_channels": 100,
               "max_queue_per_channel": 50,
-              "channel_restore_grace_seconds": 300
+              "channel_restore_grace_seconds": 300,
+              "reconnect_seconds": 600
           },
           "extractor":
           {

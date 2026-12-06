@@ -340,7 +340,30 @@ std::int32_t EffectiveResumeOffsetSeconds(const ChannelQueueEntry& input, std::i
     return 0;
 }
 
+void ResetChannelReconnectLocked(SyncChannel& ch) {
+    ch.reconnect_url.clear();
+    ch.reconnect_started = std::chrono::steady_clock::time_point{};
+    ch.reconnect_attempts = 0;
+    ch.reconnect_live = false;
+    ch.reconnect_due = std::chrono::steady_clock::time_point{};
+    ch.reconnect_start_pending = false;
+    ch.reconnect_start_title.clear();
+    ch.reconnect_start_artist.clear();
+    ch.reconnect_start_duration = 0;
+    ch.reconnect_start_url.clear();
+    ch.reconnect_label_index = -1;
+    ch.reconnect_label_pawn.clear();
+    ch.reconnect_live_title_pending = false;
+    ch.reconnect_live_title_pawn.clear();
+}
+
+// Seconds between reconnection attempts; the last value repeats until the retry window ends.
+constexpr std::int32_t kChannelReconnectDelaysSeconds[] = {5, 15, 30, 60};
+// A finished track with another entry to play waits at most this long before the channel moves on.
+constexpr std::int32_t kChannelReconnectWindowWithNextSeconds = 60;
+
 void ClearChannelSuspensionLocked(SyncChannel& ch, bool drop_track) {
+    ResetChannelReconnectLocked(ch);
     ch.idle_suspended = false;
     ch.restore_wanted = false;
     ch.resume_offset_seconds = 0;
@@ -1168,6 +1191,7 @@ void AudioEngine::Tick() {
 
     auto now = std::chrono::steady_clock::now();
     ProcessDelayedStarts(now);
+    ProcessChannelReconnects(now);
     ProcessPendingPreResolves(now);
     ProcessPendingCompletions(now);
     UpdatePlayerSounds(now);
@@ -3276,6 +3300,166 @@ void AudioEngine::LaunchChannelLiveTitlePoll(
     }
 }
 
+namespace {
+// While a live radio's transcoder connects, no separate title poll runs; a radio that sends no inline
+// titles gets polled after this.
+constexpr std::chrono::seconds kInlineLiveTitleGrace{10};
+
+bool WantsInlineLiveTitle(const TrackMetadata& meta, std::uint32_t live_title_poll_seconds) {
+    return meta.local_file_path.empty() && IsLiveTitlePollCandidate(meta, live_title_poll_seconds);
+}
+} // namespace
+
+void AudioEngine::AttachInlineTitleCallbacks(
+    TranscoderConfig& tcfg,
+    const std::shared_ptr<ActiveStreamSession>& session,
+    const std::shared_ptr<StreamRunState>& run,
+    const TrackMetadata& meta) {
+    if (!session || !run) return;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!session->options.stream_text || !WantsInlineLiveTitle(meta, config_.live_title_poll_seconds)) {
+            return;
+        }
+        session->live_poll.inline_metadata = false;
+        session->live_poll.inline_grace_until = std::chrono::steady_clock::now() + kInlineLiveTitleGrace;
+    }
+    auto alive = alive_token_;
+    const StreamId sid = session->id;
+    auto still_current = [this, session, run, sid]() {
+        auto sit = streams_.find(sid);
+        return sit != streams_.end() && sit->second == session && !session->cancel_flag.load() &&
+               session->active_run == run && !run->cancel_flag.load();
+    };
+
+    tcfg.icy_stream_callback = [this, session, alive, still_current](bool inline_active, const std::string& station_raw) {
+        MainThreadDispatcher::Instance().Post([this, session, alive, still_current, inline_active,
+                                               station = CleanIcyStationNameUtf8(station_raw)]() {
+            if (!alive->load() || shutting_down_.load()) return;
+            bool update_station_ep = false;
+            bool update_title_ep = false;
+            std::string ep_token;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                if (!still_current()) return;
+                session->live_poll.inline_metadata = inline_active;
+                if (!inline_active || station.empty()) return;
+                if (session->station_name != station &&
+                    (session->station_name.empty() || IsGenericRadioTrackTitle(session->metadata))) {
+                    session->station_name = station;
+                    update_station_ep = !session->is_passthrough.load() && !session->token.empty();
+                }
+                if (IsGenericRadioTrackTitle(session->metadata)) {
+                    session->metadata.title = station;
+                    session->metadata.title_is_placeholder = false;
+                    update_title_ep = !session->is_passthrough.load() && !session->token.empty();
+                }
+                ep_token = session->token;
+            }
+            if (update_station_ep) http_server_.UpdateEndpointStationName(ep_token, station);
+            if (update_title_ep) http_server_.UpdateEndpointTitle(ep_token, station);
+        });
+    };
+
+    tcfg.icy_title_callback = [this, session, sid, alive, still_current](const std::string& block) {
+        std::string title;
+        if (!ExtractIcyStreamTitle(block, title) || title.empty()) return;
+        MainThreadDispatcher::Instance().Post([this, session, sid, alive, still_current, title = std::move(title)]() {
+            if (!alive->load() || shutting_down_.load()) return;
+            PlayerId owner_pid = INVALID_PLAYER_ID;
+            bool update_ep = false;
+            std::string ep_token;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                if (!still_current()) return;
+                session->live_poll.inline_metadata = true;
+                if (title == session->live_poll.last_received_title) return;
+                session->live_poll.last_received_title = title;
+                session->live_title = title;
+                owner_pid = session->is_global ? INVALID_PLAYER_ID : session->owner_player_id;
+                update_ep = !session->is_passthrough.load() && !session->token.empty();
+                ep_token = session->token;
+            }
+            Logger::Instance().Debug("Live title updated for stream " + std::to_string(sid) + " (from the stream)");
+            if (update_ep) http_server_.UpdateEndpointLiveTitle(ep_token, title);
+            DispatchAudioCallback("OnAudioStreamLiveTitleChange", {
+                owner_pid,
+                sid,
+                ConvertTextForPawn(title, config_.pawn_text_encoding)
+            });
+        });
+    };
+}
+
+void AudioEngine::AttachInlineTitleCallbacks(
+    TranscoderConfig& tcfg,
+    const std::shared_ptr<SyncChannel>& channel,
+    const std::shared_ptr<ChannelRunState>& run) {
+    if (!channel || !run) return;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (channel->active_run != run || !WantsInlineLiveTitle(channel->current_track, config_.live_title_poll_seconds)) {
+            return;
+        }
+    }
+    auto alive = alive_token_;
+    const ChannelId cid = channel->id;
+    auto still_current = [this, channel, run, cid]() {
+        auto cit = channels_.find(cid);
+        return cit != channels_.end() && cit->second == channel && channel->active_run == run &&
+               !run->cancel_flag.load();
+    };
+
+    tcfg.icy_stream_callback = [this, channel, alive, still_current](bool inline_active, const std::string& station_raw) {
+        MainThreadDispatcher::Instance().Post([this, channel, alive, still_current, inline_active,
+                                               station = CleanIcyStationNameUtf8(station_raw)]() {
+            if (!alive->load() || shutting_down_.load()) return;
+            bool update_title_ep = false;
+            std::string ep_token;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                if (!still_current()) return;
+                channel->live_poll.inline_metadata = inline_active;
+                if (!inline_active || station.empty() || !IsGenericRadioTrackTitle(channel->current_track)) return;
+                channel->current_track.title = station;
+                channel->current_track.title_is_placeholder = false;
+                update_title_ep = !channel->token.empty();
+                ep_token = channel->token;
+            }
+            if (update_title_ep) http_server_.UpdateEndpointTitle(ep_token, station);
+        });
+    };
+
+    tcfg.icy_title_callback = [this, channel, cid, alive, still_current](const std::string& block) {
+        std::string title;
+        if (!ExtractIcyStreamTitle(block, title) || title.empty()) return;
+        MainThreadDispatcher::Instance().Post([this, channel, cid, alive, still_current, title = std::move(title)]() {
+            if (!alive->load() || shutting_down_.load()) return;
+            std::string ep_token;
+            const std::string pawn_title = ConvertTextForPawn(title, config_.pawn_text_encoding);
+            bool deferred = false;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                if (!still_current()) return;
+                channel->live_poll.inline_metadata = true;
+                if (title == channel->live_poll.last_received_title) return;
+                channel->live_poll.last_received_title = title;
+                channel->live_title = title;
+                ep_token = channel->token;
+                if (channel->reconnect_start_pending) {
+                    channel->reconnect_live_title_pending = true;
+                    channel->reconnect_live_title_pawn = pawn_title;
+                    deferred = true;
+                }
+            }
+            Logger::Instance().Debug("Live title updated for channel " + std::to_string(cid) + " (from the stream)");
+            http_server_.UpdateEndpointLiveTitle(ep_token, title);
+            if (deferred) return;
+            host_.DispatchPawnCallback("OnAudioStreamChannelLiveTitleChange", {cid, pawn_title});
+        });
+    };
+}
+
 void AudioEngine::PollLiveTitles(std::chrono::steady_clock::time_point now) {
     if (shutting_down_.load() || config_.live_title_poll_seconds == 0) {
         return;
@@ -3314,6 +3498,7 @@ void AudioEngine::PollLiveTitles(std::chrono::steady_clock::time_point now) {
             if (s->cancel_flag.load() || !s->ready.load() || s->pause_flag.load()) continue;
             if (s->state.load() != StreamState::Playing) continue;
             if (s->live_poll.in_flight || s->live_poll.stopped_permanently) continue;
+            if (s->live_poll.inline_metadata || now < s->live_poll.inline_grace_until) continue;
             if (!s->options.stream_text) continue;
             if (!IsLiveTitlePollCandidate(s->metadata, config_.live_title_poll_seconds)) continue;
             if (s->live_poll.next_poll_at != std::chrono::steady_clock::time_point{} &&
@@ -3333,6 +3518,7 @@ void AudioEngine::PollLiveTitles(std::chrono::steady_clock::time_point now) {
             if (!ch->active_run || ch->active_run->cancel_flag.load() || ch->pause_flag.load()) continue;
             if (ch->state.load() != StreamState::Playing) continue;
             if (ch->live_poll.in_flight || ch->live_poll.stopped_permanently) continue;
+            if (ch->live_poll.inline_metadata || now < ch->live_poll.inline_grace_until) continue;
             if (!IsLiveTitlePollCandidate(ch->current_track, config_.live_title_poll_seconds)) continue;
             if (ch->live_poll.next_poll_at != std::chrono::steady_clock::time_point{} &&
                 now < ch->live_poll.next_poll_at) {
@@ -3798,6 +3984,7 @@ void AudioEngine::StartStreamTranscoderWorker(
                                    std::string& out_error) {
         return ReResolveExtractorTrack(failed_meta, dl_cancel, alive, out_meta, out_error);
     };
+    AttachInlineTitleCallbacks(tcfg, session, run, local_meta);
 
     HttpStreamingServer* http_srv_ptr = &http_server_;
     std::atomic<bool>* shutdown_ptr = &shutting_down_;
@@ -5286,6 +5473,7 @@ bool AudioEngine::PlayChannelLocked(
     ch->idle_suspended = false;
     ch->resume_offset_seconds = 0;
     ch->idle_since = std::chrono::steady_clock::time_point{};
+    ResetChannelReconnectLocked(*ch);
     ch->track_started_at = std::chrono::steady_clock::time_point{};
     ch->paused_since = std::chrono::steady_clock::time_point{};
     ch->paused_accumulated = std::chrono::steady_clock::duration::zero();
@@ -5457,10 +5645,18 @@ void AudioEngine::HandleChannelTrackError(
     std::vector<PlayerAudioCommand> cmds;
     bool active_match = false;
     bool hit_error_cap = false;
+    bool reconnecting = false;
+    std::int32_t reconnect_attempt = 0;
+    std::int32_t reconnect_wait_ms = 0;
+    std::int32_t gave_up_after_seconds = -1;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (channel->active_run == run) {
             active_match = true;
+            reconnecting = TryScheduleChannelReconnectLocked(
+                channel, err_code, err_msg, cmds, reconnect_attempt, reconnect_wait_ms, gave_up_after_seconds);
+        }
+        if (active_match && !reconnecting) {
             ++channel->consecutive_errors;
             if (channel->consecutive_errors >= 5) {
                 hit_error_cap = true;
@@ -5489,6 +5685,32 @@ void AudioEngine::HandleChannelTrackError(
     }
     if (!active_match) return;
 
+    if (reconnecting) {
+        ApplyPlayerAudioCommands(cmds);
+        const std::string wait_text = std::to_string(reconnect_wait_ms / 1000) + " s (attempt " +
+                                      std::to_string(reconnect_attempt) + ")";
+        if (reconnect_attempt == 1) {
+            Logger::Instance().Warn(
+                "Channel " + std::to_string(channel->id) + " lost its network connection; retrying in " + wait_text);
+        } else {
+            Logger::Instance().Debug(
+                "Channel " + std::to_string(channel->id) + " still offline; retrying in " + wait_text);
+        }
+        host_.DispatchPawnCallback("OnAudioStreamChannelReconnecting", {
+            channel->id,
+            reconnect_attempt,
+            reconnect_wait_ms,
+            static_cast<std::int32_t>(err_code),
+            ConvertTextForPawn(err_msg, config_.pawn_text_encoding)
+        });
+        return;
+    }
+    if (gave_up_after_seconds >= 0) {
+        Logger::Instance().Warn(
+            "Channel " + std::to_string(channel->id) + " could not reconnect within " +
+            std::to_string(gave_up_after_seconds) + " s; giving up on the track");
+    }
+
     host_.DispatchPawnCallback("OnAudioStreamChannelError", {
         channel->id,
         static_cast<std::int32_t>(err_code),
@@ -5504,6 +5726,232 @@ void AudioEngine::HandleChannelTrackError(
     ApplyPlayerAudioCommands(cmds);
     if (!hit_error_cap && next_run && !next_track.empty()) {
         StartChannelWorker(channel, next_run, next_track);
+    }
+}
+
+bool AudioEngine::IsTransientNetworkFailure(ErrorCode code, const std::string& message) {
+    if (code != ErrorCode::NetworkError && code != ErrorCode::ExtractionFailed) {
+        return false;
+    }
+    std::string lower = message;
+    for (char& c : lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    // An HTTP answer means the network works: the server itself refused the request. ("WinHTTP error
+    // code N" is a transport error, not an HTTP answer.)
+    if (lower.find("http status") != std::string::npos) {
+        return false;
+    }
+    for (std::size_t pos = lower.find("http error"); pos != std::string::npos; pos = lower.find("http error", pos + 1)) {
+        if (pos < 3 || lower.compare(pos - 3, 3, "win") != 0) {
+            return false;
+        }
+    }
+    static const char* const kMarkers[] = {
+        // Plugin HTTP client (asio, WinHTTP, libcurl)
+        "dns resolution failed", "tcp connect failed", "tcp write failed",
+        "winhttp error code 12002", "winhttp error code 12007", "winhttp error code 12029",
+        "winhttp error code 12030", "resolve host", "timeout was reached", "connect to server",
+        "receiving data from the peer", "sending data to the peer", "server returned nothing",
+        "live audio stream disconnected unexpectedly",
+        // Socket errors
+        "connection reset", "connection aborted", "connection refused", "timed out", "host unreachable",
+        "network unreachable", "network is unreachable", "network is down",
+        // yt-dlp (Python)
+        "getaddrinfo failed", "failed to resolve", "name or service not known",
+        "temporary failure in name resolution", "nodename nor servname", "no address associated with hostname",
+        "errno 11001", "errno 11004", "remote end closed connection", "connection broken",
+    };
+    for (const char* marker : kMarkers) {
+        if (lower.find(marker) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AudioEngine::TryScheduleChannelReconnectLocked(
+    const std::shared_ptr<SyncChannel>& channel,
+    ErrorCode err_code,
+    const std::string& err_msg,
+    std::vector<PlayerAudioCommand>& out_cmds,
+    std::int32_t& out_attempt,
+    std::int32_t& out_wait_ms,
+    std::int32_t& out_gave_up_after_seconds) {
+    SyncChannel& ch = *channel;
+    const std::string url = ch.current_input.utf8_url;
+    if (config_.channel_reconnect_seconds == 0 || shutting_down_.load() || url.empty() || !ch.buffer ||
+        StreamResolver::IsLibraryUrl(url) || !IsTransientNetworkFailure(err_code, err_msg)) {
+        ResetChannelReconnectLocked(ch);
+        return false;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (ch.reconnect_url != url || ch.reconnect_started == std::chrono::steady_clock::time_point{}) {
+        ResetChannelReconnectLocked(ch);
+        ch.reconnect_url = url;
+        ch.reconnect_started = now;
+    }
+    ch.reconnect_live = ch.reconnect_live || ch.current_track.is_live;
+
+    // Live streams and channels with nothing else to play keep retrying for the whole window; a finished
+    // track with another entry after it gives up sooner so the playlist moves on.
+    std::int64_t window_seconds = config_.channel_reconnect_seconds;
+    const std::string next_url = GetNextChannelTrackUrlLocked(ch);
+    if (!ch.reconnect_live && !next_url.empty() && next_url != url) {
+        window_seconds = std::min<std::int64_t>(window_seconds, kChannelReconnectWindowWithNextSeconds);
+    }
+    constexpr std::int32_t kDelayCount =
+        static_cast<std::int32_t>(sizeof(kChannelReconnectDelaysSeconds) / sizeof(kChannelReconnectDelaysSeconds[0]));
+    const std::int32_t delay_seconds =
+        kChannelReconnectDelaysSeconds[std::min<std::int32_t>(ch.reconnect_attempts, kDelayCount - 1)];
+    const std::int64_t elapsed_seconds =
+        std::chrono::duration_cast<std::chrono::seconds>(now - ch.reconnect_started).count();
+    if (elapsed_seconds + delay_seconds > window_seconds) {
+        if (ch.reconnect_attempts > 0) {
+            out_gave_up_after_seconds = static_cast<std::int32_t>(elapsed_seconds);
+        }
+        ResetChannelReconnectLocked(ch);
+        return false;
+    }
+
+    // The channel keeps an active (waiting) run, so skip, stop and play work as usual while it waits.
+    ++ch.reconnect_attempts;
+    ch.reconnect_start_pending = false;
+    ch.reconnect_live_title_pending = false;
+    ch.reconnect_live_title_pawn.clear();
+    CancelPendingChannelCompletionLocked(ch.id);
+    ch.next_generation = ch.buffer->PrepareNextTrack();
+    auto retry_run = std::make_shared<ChannelRunState>();
+    retry_run->generation = ch.next_generation;
+    ch.active_run = retry_run;
+    ch.live_title.clear();
+    ch.live_poll = LiveTitlePollState{};
+    ch.track_started_at = std::chrono::steady_clock::time_point{};
+    ch.paused_since = std::chrono::steady_clock::time_point{};
+    ch.paused_accumulated = std::chrono::steady_clock::duration::zero();
+    ch.seek_base_offset = std::chrono::seconds::zero();
+    ch.state.store(StreamState::Reconnecting);
+    ch.reconnect_due = now + std::chrono::seconds(delay_seconds);
+    DetachChannelRangeListenersLocked(channel, out_cmds);
+    for (PlayerId pid : ch.listeners) {
+        ReconcilePlayerLocked(pid, nullptr, out_cmds);
+    }
+    MarkChannelDirtyLocked(ch);
+    has_channel_reconnects_ = true;
+    out_attempt = ch.reconnect_attempts;
+    out_wait_ms = delay_seconds * 1000;
+    return true;
+}
+
+void AudioEngine::ProcessChannelReconnects(std::chrono::steady_clock::time_point now) {
+    struct DueRetry {
+        std::shared_ptr<SyncChannel> channel;
+        std::shared_ptr<ChannelRunState> run;
+        std::string url;
+        std::int32_t attempt{0};
+    };
+    struct Recovered {
+        ChannelId id{INVALID_CHANNEL_ID};
+        std::int64_t seconds{0};
+        std::string title;
+        std::string artist;
+        std::int32_t duration{0};
+        std::string url;
+        std::int32_t label_index{-1};
+        std::string label_pawn;
+        bool has_live_title{false};
+        std::string live_title_pawn;
+    };
+    std::vector<DueRetry> due;
+    std::vector<Recovered> recovered;
+    std::vector<PlayerAudioCommand> cmds;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!has_channel_reconnects_ || shutting_down_.load()) return;
+        bool still_active = false;
+        for (auto& [cid, ch] : channels_) {
+            (void)cid;
+            if (!ch || ch->reconnect_url.empty()) continue;
+            const StreamState st = ch->state.load();
+            if (!ch->active_run || ch->active_run->cancel_flag.load() ||
+                ch->current_input.utf8_url != ch->reconnect_url) {
+                // A script action (stop, skip, another track) or idle suspension replaced the retried run.
+                ResetChannelReconnectLocked(*ch);
+                continue;
+            }
+            if (ch->reconnect_due != std::chrono::steady_clock::time_point{}) {
+                if (st != StreamState::Reconnecting) {
+                    ResetChannelReconnectLocked(*ch);
+                    continue;
+                }
+                still_active = true;
+                if (now < ch->reconnect_due) continue;
+                ch->reconnect_due = std::chrono::steady_clock::time_point{};
+                ch->state.store(StreamState::Resolving);
+                due.push_back(DueRetry{ch, ch->active_run, ch->current_input.utf8_url, ch->reconnect_attempts});
+                continue;
+            }
+            if (st == StreamState::Buffering && ch->reconnect_start_pending) {
+                const bool audio_arrived = ch->buffer &&
+                    ch->buffer->CurrentGeneration() == ch->active_run->generation &&
+                    ch->buffer->TotalWritten() > ch->buffer->CurrentGenerationStartOffset();
+                if (!audio_arrived) {
+                    still_active = true;
+                    continue;
+                }
+                Recovered r;
+                r.id = ch->id;
+                r.seconds = std::chrono::duration_cast<std::chrono::seconds>(now - ch->reconnect_started).count();
+                r.title = ch->reconnect_start_title;
+                r.artist = ch->reconnect_start_artist;
+                r.duration = ch->reconnect_start_duration;
+                r.url = ch->reconnect_start_url;
+                r.label_index = ch->reconnect_label_index;
+                r.label_pawn = ch->reconnect_label_pawn;
+                r.has_live_title = ch->reconnect_live_title_pending;
+                r.live_title_pawn = ch->reconnect_live_title_pawn;
+                const bool paused = ch->pause_flag.load();
+                ch->track_started_at = now;
+                ch->paused_since = paused ? now : std::chrono::steady_clock::time_point{};
+                ch->paused_accumulated = std::chrono::steady_clock::duration::zero();
+                ch->state.store(paused ? StreamState::Paused : StreamState::Playing);
+                if (ch->spatial.use_position) {
+                    RefreshChannelSpatialLocked(ch, nullptr, cmds);
+                } else {
+                    for (PlayerId pid : ch->listeners) {
+                        ReconcilePlayerLocked(pid, nullptr, cmds);
+                    }
+                }
+                ResetChannelReconnectLocked(*ch);
+                recovered.push_back(std::move(r));
+                continue;
+            }
+            if (st == StreamState::Resolving || st == StreamState::Buffering) {
+                still_active = true; // Retry in flight
+                continue;
+            }
+            ResetChannelReconnectLocked(*ch);
+        }
+        has_channel_reconnects_ = still_active;
+    }
+    ApplyPlayerAudioCommands(cmds);
+    for (const auto& r : recovered) {
+        Logger::Instance().Info(
+            "Channel " + std::to_string(r.id) + " reconnected after " + std::to_string(r.seconds) + " s");
+        host_.DispatchPawnCallback("OnAudioStreamChannelTrackStart", {r.id, r.title, r.artist, r.duration, r.url});
+        if (r.label_index >= 0) {
+            host_.DispatchPawnCallback("OnAudioStreamChannelLabelChange", {r.id, r.label_index, r.label_pawn});
+        }
+        if (r.has_live_title) {
+            host_.DispatchPawnCallback("OnAudioStreamChannelLiveTitleChange", {r.id, r.live_title_pawn});
+        }
+    }
+    for (const auto& d : due) {
+        Logger::Instance().Debug(
+            "Channel " + std::to_string(d.channel->id) + " retrying its track (attempt " +
+            std::to_string(d.attempt) + ")");
+        StartChannelWorker(d.channel, d.run, d.url);
     }
 }
 
@@ -5635,11 +6083,14 @@ void AudioEngine::CompleteResolvedChannelTrackStart(
     std::int32_t cb_duration = 0;
     std::int32_t auto_label_index = -1;
     std::string auto_label_pawn;
+    bool defer_start = false;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (channel->active_run != run || channels_.find(channel->id) == channels_.end()) return;
         channel->current_track = local_track;
         channel->consecutive_errors = 0;
+        defer_start = channel->reconnect_attempts > 0 &&
+                      channel->reconnect_url == channel->current_input.utf8_url;
         if (channel->current_input.utf8_label.empty() && !local_track.is_live &&
             !IsGenericRadioTrackTitle(local_track)) {
             // Entries queued without a label (pasted links) take the real track title once it is known.
@@ -5667,12 +6118,17 @@ void AudioEngine::CompleteResolvedChannelTrackStart(
         channel->track_started_at = start_now;
         channel->paused_accumulated = std::chrono::steady_clock::duration::zero();
         channel->paused_since = channel->pause_flag.load() ? start_now : std::chrono::steady_clock::time_point{};
-        channel->state.store(channel->pause_flag.load() ? StreamState::Paused : StreamState::Playing);
-        if (channel->spatial.use_position) {
-            RefreshChannelSpatialLocked(channel, fetched_snaps ? &snapshots : nullptr, cmds);
+        if (defer_start) {
+            // Reconnection retry: listeners are attached once audio arrives (ProcessChannelReconnects).
+            channel->state.store(StreamState::Buffering);
         } else {
-            for (PlayerId pid : channel->listeners) {
-                ReconcilePlayerLocked(pid, nullptr, cmds);
+            channel->state.store(channel->pause_flag.load() ? StreamState::Paused : StreamState::Playing);
+            if (channel->spatial.use_position) {
+                RefreshChannelSpatialLocked(channel, fetched_snaps ? &snapshots : nullptr, cmds);
+            } else {
+                for (PlayerId pid : channel->listeners) {
+                    ReconcilePlayerLocked(pid, nullptr, cmds);
+                }
             }
         }
         cb_title = ConvertTextForPawn(local_track.title, config_.pawn_text_encoding);
@@ -5688,6 +6144,15 @@ void AudioEngine::CompleteResolvedChannelTrackStart(
             icy_title = local_track.title.empty() ? channel->name : local_track.title;
             icy_artist = local_track.artist;
         }
+        if (defer_start) {
+            channel->reconnect_start_pending = true;
+            channel->reconnect_start_title = cb_title;
+            channel->reconnect_start_artist = cb_artist;
+            channel->reconnect_start_duration = cb_duration;
+            channel->reconnect_start_url = cb_url;
+            channel->reconnect_label_index = auto_label_index;
+            channel->reconnect_label_pawn = auto_label_pawn;
+        }
     }
     http_server_.UpdateEndpointMetadata(channel->token, icy_title, icy_artist, channel->buffer);
     std::string preserved_live_title;
@@ -5695,21 +6160,27 @@ void AudioEngine::CompleteResolvedChannelTrackStart(
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (channel->active_run == run) {
             preserved_live_title = channel->live_title;
+            if (WantsInlineLiveTitle(local_track, config_.live_title_poll_seconds)) {
+                channel->live_poll.inline_metadata = false;
+                channel->live_poll.inline_grace_until = std::chrono::steady_clock::now() + kInlineLiveTitleGrace;
+            }
         }
     }
     if (!preserved_live_title.empty()) {
         http_server_.UpdateEndpointLiveTitle(channel->token, preserved_live_title);
     }
     ApplyPlayerAudioCommands(cmds);
-    host_.DispatchPawnCallback("OnAudioStreamChannelTrackStart", {
-        channel->id,
-        cb_title,
-        cb_artist,
-        cb_duration,
-        cb_url
-    });
-    if (auto_label_index >= 0) {
-        host_.DispatchPawnCallback("OnAudioStreamChannelLabelChange", {channel->id, auto_label_index, auto_label_pawn});
+    if (!defer_start) {
+        host_.DispatchPawnCallback("OnAudioStreamChannelTrackStart", {
+            channel->id,
+            cb_title,
+            cb_artist,
+            cb_duration,
+            cb_url
+        });
+        if (auto_label_index >= 0) {
+            host_.DispatchPawnCallback("OnAudioStreamChannelLabelChange", {channel->id, auto_label_index, auto_label_pawn});
+        }
     }
     PollLiveTitles(std::chrono::steady_clock::now());
 
@@ -5733,6 +6204,7 @@ void AudioEngine::CompleteResolvedChannelTrackStart(
                                    std::string& out_error) {
         return ReResolveExtractorTrack(failed_meta, dl_cancel, alive, out_meta, out_error);
     };
+    AttachInlineTitleCallbacks(tcfg, channel, run);
 
     std::atomic<bool>* shutdown_ptr = &shutting_down_;
     auto enqueued_at = std::chrono::steady_clock::now();
@@ -8197,7 +8669,8 @@ AudioEngine::ChannelPersistSnapshot AudioEngine::CaptureChannelPersistSnapshotLo
     snap.was_playing = ch.restore_wanted ||
                        (ch.active_run != nullptr &&
                         (st == StreamState::Resolving || st == StreamState::Buffering ||
-                         st == StreamState::Playing || st == StreamState::Paused));
+                         st == StreamState::Playing || st == StreamState::Paused ||
+                         st == StreamState::Reconnecting));
     snap.queue.assign(ch.queue.begin(), ch.queue.end());
     snap.spatial = ch.spatial;
     snap.spatial.attach_player_id = INVALID_PLAYER_ID; // Player/vehicle IDs do not survive server restarts
