@@ -149,7 +149,7 @@ ctest --test-dir build -R core_tests --output-on-failure
 <details>
 <summary>Show the version history</summary>
 
-### Unreleased
+### 2.5.0 — 07/12/2026
 - **Automatic Reconnection**:
   - When a channel's track fails because of the network (DNS, timeouts, refused or dropped connections, including a live radio dropping mid-stream), the channel waits and tries the same track again (`5`, `15`, `30`, then every `60` s) instead of failing at once, so radios and playlists come back by themselves when a server's connection returns.
   - The new `OnAudioStreamChannelReconnecting(channelid, attempt, wait_ms, error_code, error_message[])` callback reports each wait, and the channel reads the new `SA_STATE_RECONNECTING` state. Listeners stop hearing the channel while it waits and are attached again when the audio returns; failed retries fire nothing else, and `OnAudioStreamChannelTrackStart` fires once the track is really back.
