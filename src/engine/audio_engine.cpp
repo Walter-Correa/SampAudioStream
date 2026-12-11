@@ -414,6 +414,16 @@ bool IsGenericRadioTrackTitle(const TrackMetadata& meta) {
            meta.title == "Radio Stream";
 }
 
+// A live radio's title says nothing about the entry, but a live stream from a platform (a YouTube or Twitch live)
+// keeps its stream name for as long as it is on air, so it names a queue entry as well as a video title does.
+bool TitleCanNameQueueEntry(const TrackMetadata& meta) {
+    if (!meta.is_live) return true;
+    std::string extractor = meta.extractor_name;
+    std::transform(extractor.begin(), extractor.end(), extractor.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return !extractor.empty() && extractor != "direct" && extractor != "library" && extractor != "generic";
+}
+
 } // namespace
 
 bool AudioEngine::ShouldUseDirectPassthrough(const ActiveStreamSession& session) const {
@@ -2049,6 +2059,14 @@ std::string AudioEngine::BuildSessionPlayUrlLocked(const ActiveStreamSession& se
         url += "/" + std::to_string(session.options_version);
     }
     std::uint64_t resume_off = session.pause_flag.load() ? session.paused_offset : session.resync_offset;
+    if (session.metadata.is_live && !session.is_global && session.buffer) {
+        // A live source keeps going while the player is away (sound, mute, pause, new options), so the player
+        // comes back as close to live as a channel join, not where they left it.
+        const std::uint64_t written = session.buffer->TotalWritten();
+        const std::uint64_t lead = StreamEndpointInfo{}.live_burst_bytes;
+        resume_off = std::max<std::uint64_t>(
+            session.buffer->CurrentGenerationStartOffset(), (written > lead) ? written - lead : 0);
+    }
     if (resume_off > 0) {
         url += "?resume=" + std::to_string(resume_off);
     }
@@ -2416,10 +2434,16 @@ void AudioEngine::ReconcilePlayerLocked(
         return;
     }
 
+    // The resume point only matters when the stream is (re)sent: a live session's moves forward with every byte
+    // written, so on its own it must not restart a stream the client is already playing.
+    auto without_resume = [](const std::string& url) {
+        const std::size_t q = url.find("?resume=");
+        return (q == std::string::npos) ? url : url.substr(0, q);
+    };
     if (identity_changed ||
         desired_gen != arb.client_generation ||
         desired_opt_ver != arb.client_options_version ||
-        desired_url != arb.client_url ||
+        without_resume(desired_url) != without_resume(arb.client_url) ||
         std::abs(desired_dist - arb.client_distance) > 0.001f) {
         PlayerAudioCommand cmd{
             player_id, true, desired_url, desired_pos, desired_dist, desired_use_pos
@@ -4025,7 +4049,7 @@ void AudioEngine::StartStreamTranscoderWorker(
         if (!run->cancel_flag.load() && !session->cancel_flag.load() && !shutdown_ptr->load() && alive->load()) {
             if (ok) {
                 auto eof_at = std::chrono::steady_clock::now();
-                std::uint32_t lead_ms = tcfg.pace_realtime ? tcfg.initial_burst_ms : 0;
+                std::uint32_t lead_ms = tcfg.pace_realtime ? tcfg.initial_burst_ms : transcoder.PacedLeadMs();
                 auto [min_dl, max_dl] = MakeCompletionDeadlines(eof_at, lead_ms);
                 MainThreadDispatcher::Instance().Post([this, session, run, alive, min_dl, max_dl]() {
                     if (!alive->load() || shutting_down_.load() || session->cancel_flag.load() || run->cancel_flag.load()) {
@@ -6091,7 +6115,7 @@ void AudioEngine::CompleteResolvedChannelTrackStart(
         channel->consecutive_errors = 0;
         defer_start = channel->reconnect_attempts > 0 &&
                       channel->reconnect_url == channel->current_input.utf8_url;
-        if (channel->current_input.utf8_label.empty() && !local_track.is_live &&
+        if (channel->current_input.utf8_label.empty() && TitleCanNameQueueEntry(local_track) &&
             !IsGenericRadioTrackTitle(local_track)) {
             // Entries queued without a label (pasted links) take the real track title once it is known.
             const std::string auto_label = SanitizeQueueLabelUtf8(local_track.title);
@@ -6236,7 +6260,7 @@ void AudioEngine::CompleteResolvedChannelTrackStart(
 
         if (!run->cancel_flag.load() && !shutdown_ptr->load() && alive->load()) {
             auto eof_at = std::chrono::steady_clock::now();
-            std::uint32_t lead_ms = tcfg.pace_realtime ? tcfg.initial_burst_ms : 0;
+            std::uint32_t lead_ms = tcfg.pace_realtime ? tcfg.initial_burst_ms : transcoder.PacedLeadMs();
             auto [min_dl, max_dl] = MakeCompletionDeadlines(eof_at, lead_ms);
             MainThreadDispatcher::Instance().Post([this, channel, run, min_dl, max_dl, alive]() {
                 if (!alive->load() || shutting_down_.load() || run->cancel_flag.load()) return;
@@ -7705,7 +7729,7 @@ void AudioEngine::FillQueueLabelsFromMetadata(ChannelId channel_id, const std::s
         if (shutting_down_.load() || !alive->load()) return;
         ResolveResult resolved = resolver_.Resolve(url_or_query, nullptr);
         if (shutting_down_.load() || !alive->load()) return;
-        if (!resolved.success || resolved.metadata.is_live || IsGenericRadioTrackTitle(resolved.metadata)) return;
+        if (!resolved.success || !TitleCanNameQueueEntry(resolved.metadata) || IsGenericRadioTrackTitle(resolved.metadata)) return;
         const std::string label = SanitizeQueueLabelUtf8(resolved.metadata.title);
         if (label.empty()) return;
         const std::string pawn = ConvertTextForPawn(label, config_.pawn_text_encoding);

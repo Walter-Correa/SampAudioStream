@@ -582,6 +582,13 @@ private:
             to_read = std::min(to_read, kIcyMetaInterval - bytes_since_meta_);
         }
 
+        // A listener the ring has overtaken resumes from the oldest audio left, at an MP3 frame start.
+        const std::uint64_t earliest = endpoint_.buffer->EarliestAvailableOffset();
+        if (read_offset_ < earliest) {
+            read_offset_ = earliest;
+            AlignOffsetToMp3Frame(*endpoint_.buffer, read_offset_);
+        }
+
         std::size_t n = endpoint_.buffer->Read(read_offset_, write_buf_.data(), to_read, 0);
         if (n > 0) {
             if (icy_metadata_requested_) {

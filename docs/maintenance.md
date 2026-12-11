@@ -124,7 +124,7 @@ If a release run fails after that commit, run it again with **auto**: it publish
 | open.mp / SA-MP SDK pull request without ABI change | No. It goes out with the next release. |
 | Library update (from the issue) | **Yes**. Nothing breaks while it waits; prioritize security fixes. |
 | Plugin code change | **Yes**. |
-| Dependabot (GitHub Actions) pull request, documentation or workflow changes | No. |
+| Documentation, workflow or GitHub Actions version changes | No. |
 
 Several changes can wait in `### Unreleased` and go out in one release.
 
@@ -142,7 +142,7 @@ Several changes can wait in `### Unreleased` and go out in one release.
 | What | How | Your part |
 | :--- | :--- | :--- |
 | Build, tests and release packaging (Windows and Linux) | `build.yml` on every push and pull request; `release.yml` started by hand: sets the version, turns `### Unreleased` into its changelog, builds and publishes. | Run the release and pick auto, patch, minor or major (2.7). |
-| GitHub Actions versions | Dependabot (`.github/dependabot.yml`), monthly, all actions grouped in one pull request. | Merge when the build passes. |
+| GitHub Actions versions | By hand. The workflows use each action by its major version (`actions/checkout@v7`), which already brings its fixes; GitHub warns in the workflow runs for months before it retires an old major version. | When a run warns or fails over an action version, raise it in `.github/workflows/*.yml` and run it again. |
 | Deno / QuickJS-ng pins and platform SDKs (`cmake/sdk-pins.txt`) | `dependencies.yml` (weekly, Monday 06:00 UTC, or by hand from the Actions tab) runs `.github/scripts/check_dependencies.py`. Runtime updates rewrite the version constant, every download URL and every SHA-256 hash (computed from the downloaded asset and cross-checked with GitHub's asset digest); SDK updates move the pin to the new upstream commit and check the open.mp component ABI. Everything found goes into one `deps/update-*` pull request that also writes its changelog line under `### Unreleased`, is labelled **needs release** when servers need it (with how urgent it is), and starts the Build workflow on its branch. Only one such pull request is open at a time. | Read the release notes / compare link, wait for the build, test YouTube playback (or the latest open.mp server), merge; release when labelled. |
 | Libraries in `cmake/Dependencies.cmake` | The same weekly run keeps one open issue, **"Pinned library updates available"**, listing newer upstream releases (section 2.3) and which version to release them in; it closes the issue when everything matches. | Review the changes (security first), update by hand and release. |
 

@@ -4,6 +4,7 @@
 #include "sampaudiostream/core/types.hpp"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -35,6 +36,10 @@ struct TranscoderConfig {
     std::uint32_t retry_backoff_first_ms{500};
     std::uint32_t retry_backoff_second_ms{1500};
     std::uint64_t start_offset_ms{0};
+    // Live radios (not HLS) send a burst of past audio on connect. The output is held until the source slows to
+    // real time, then only the newest live_backlog_keep_bytes go out (0 = off), the same distance from the newest
+    // audio as a listener joining a live channel later (StreamEndpointInfo::live_burst_bytes).
+    std::size_t live_backlog_keep_bytes{48 * 1024};
     std::string base_dir;
     ReResolveCallback re_resolve_callback;
 
@@ -66,6 +71,10 @@ public:
         std::atomic<float>& volume_percent,
         std::string& out_error,
         ErrorCode* out_error_code = nullptr);
+
+    // How far ahead of real time the output was paced when Run returned (0 when not paced), so the end of the
+    // audio is reported once the listeners have played it.
+    std::uint32_t PacedLeadMs() const;
 
 private:
     struct Impl;

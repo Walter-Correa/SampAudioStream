@@ -43,6 +43,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -327,6 +328,191 @@ HttpClient::HeaderMap WithIcyMetadataRequest(const HttpClient::HeaderMap& header
     return out;
 }
 
+// MPEG audio Layer III frame header: frame length in bytes (0 = not a valid header) and bitrate in bit/s.
+std::size_t Mp3FrameInfo(const std::uint8_t* h, int* out_bitrate_bps = nullptr) {
+    if (h[0] != 0xFF || (h[1] & 0xE0u) != 0xE0u) return 0;
+    const unsigned int version = (h[1] >> 3) & 0x03u; // 0=2.5, 1=reserved, 2=2, 3=1
+    const unsigned int layer = (h[1] >> 1) & 0x03u;   // 1=Layer III
+    const unsigned int br_idx = (h[2] >> 4) & 0x0Fu;
+    const unsigned int sr_idx = (h[2] >> 2) & 0x03u;
+    const unsigned int pad = (h[2] >> 1) & 0x01u;
+    if (version == 1 || layer != 1 || br_idx == 0 || br_idx == 15 || sr_idx == 3) return 0;
+    static constexpr int kBitratesV1L3[16] = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0};
+    static constexpr int kBitratesV2L3[16] = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0};
+    static constexpr int kSampleRates[4][3] = {{11025, 12000, 8000}, {0, 0, 0}, {22050, 24000, 16000}, {44100, 48000, 32000}};
+    const int bitrate = (version == 3 ? kBitratesV1L3[br_idx] : kBitratesV2L3[br_idx]) * 1000;
+    const int srate = kSampleRates[version][sr_idx];
+    if (bitrate <= 0 || srate <= 0) return 0;
+    if (out_bitrate_bps) *out_bitrate_bps = bitrate;
+    const int coef = (version == 3) ? 144 : 72;
+    return static_cast<std::size_t>((coef * bitrate) / srate + static_cast<int>(pad));
+}
+
+// Live radios (Icecast/SHOUTcast) answer a new connection with a burst of past audio, sometimes close to a
+// minute of it. Written straight to the ring, a listener connected before the first audio starts at the oldest
+// of it: far behind the live edge and behind anyone who joins later (they start live_backlog_keep_bytes before
+// the newest audio). The gate holds the MP3 output until the source slows to its real-time rate (or kMaxHold
+// passes), writes only the newest keep bytes from a frame start, then lets everything through.
+// Only the thread that writes the output uses it.
+class LiveBacklogGate {
+public:
+    LiveBacklogGate(std::shared_ptr<AudioStreamBuffer> out, std::uint64_t generation, std::size_t keep_bytes)
+        : out_(std::move(out)), generation_(generation), keep_bytes_(keep_bytes), holding_(keep_bytes > 0) {}
+
+    // A source that turned out to be a file (its reply has a length) is not held: it is written whole.
+    void SetFiniteFlag(const std::atomic<bool>* finite) { finite_ = finite; }
+
+    void Write(const std::uint8_t* data, std::size_t size) {
+        if (!data || size == 0 || !out_) return;
+        if (holding_ && finite_ && finite_->load(std::memory_order_acquire)) Release(true);
+        if (!holding_) {
+            if (resync_) {
+                WriteFromFrameStart(data, size);
+            } else {
+                out_->Write(data, size, generation_);
+            }
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (received_ == 0) first_at_ = now;
+        held_.insert(held_.end(), data, data + size);
+        received_ += size;
+        arrivals_.push_back(Arrival{now, received_});
+        if (byte_rate_ == 0) FindByteRate();
+        if (held_.size() > keep_bytes_ * 4 + kAlignSlack) {
+            const std::size_t drop = held_.size() - (keep_bytes_ + kAlignSlack);
+            held_.erase(held_.begin(), held_.begin() + static_cast<std::ptrdiff_t>(drop));
+            skipped_ += drop;
+            scan_pos_ = (scan_pos_ > drop) ? scan_pos_ - drop : 0;
+        }
+        if (ShouldRelease(now)) Release();
+    }
+
+    // Raw MP3 bytes were dropped (a paused live source): what was held before is stale, and the next bytes
+    // may start inside a frame, so they go out from the next frame start.
+    void MarkGap() {
+        if (holding_) {
+            held_.clear();
+            arrivals_.clear();
+            received_ = 0;
+            scan_pos_ = 0;
+            return;
+        }
+        resync_ = true;
+        sync_buf_.clear();
+    }
+
+    // Ends the hold. With everything set (the source ended or is a file) all that is held goes out, since a
+    // source that ends within the hold was not a live burst.
+    void Release(bool everything = false) {
+        if (!holding_) return;
+        holding_ = false;
+        const std::size_t start =
+            everything ? 0 : AlignedStart((held_.size() > keep_bytes_) ? held_.size() - keep_bytes_ : 0);
+        skipped_ += start;
+        if (skipped_ > 0) {
+            std::ostringstream oss;
+            oss << "Live source backlog skipped: " << (skipped_ / 1024) << " KB";
+            if (byte_rate_ > 0) {
+                oss << " (~" << std::fixed << std::setprecision(1)
+                    << static_cast<double>(skipped_) / static_cast<double>(byte_rate_) << " s)";
+            }
+            oss << " of past audio, " << ((held_.size() - start) / 1024) << " KB kept after "
+                << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - first_at_).count()
+                << " ms";
+            Logger::Instance().Debug(oss.str());
+        }
+        if (start < held_.size()) {
+            out_->Write(held_.data() + start, held_.size() - start, generation_);
+        }
+        held_.clear();
+        held_.shrink_to_fit();
+        arrivals_.clear();
+    }
+
+private:
+    static constexpr std::size_t kAlignSlack = 8 * 1024;
+    // A radio's burst arrives at network speed, tens of times real time, and ends in a second or two; the audio
+    // after it comes in small pieces at real time. A short window tells them apart, so the wait after the burst
+    // stays short. The window also covers one network round trip of a distant server, so a pause between the
+    // first packets of the burst is not taken for its end.
+    static constexpr std::chrono::milliseconds kMinHold{300};
+    static constexpr std::chrono::milliseconds kMaxHold{4000};
+    static constexpr std::chrono::milliseconds kRateWindow{300};
+    static constexpr std::uint64_t kBurstFactor = 3;
+
+    struct Arrival {
+        std::chrono::steady_clock::time_point at;
+        std::uint64_t total;
+    };
+
+    // Real-time rate from the bitrate of the first frame followed by another frame header.
+    void FindByteRate() {
+        for (; scan_pos_ + 4 <= held_.size(); ++scan_pos_) {
+            int bitrate = 0;
+            const std::size_t len = Mp3FrameInfo(held_.data() + scan_pos_, &bitrate);
+            if (len == 0) continue;
+            if (scan_pos_ + len + 4 > held_.size()) return;
+            if (Mp3FrameInfo(held_.data() + scan_pos_ + len) == 0) continue;
+            byte_rate_ = static_cast<std::uint64_t>(bitrate) / 8;
+            return;
+        }
+    }
+
+    // Released once the bytes of the last window fit within kBurstFactor times the real-time rate (the burst is over).
+    bool ShouldRelease(std::chrono::steady_clock::time_point now) {
+        const auto held_for = now - first_at_;
+        if (held_for >= kMaxHold) return true;
+        if (held_for < kMinHold || byte_rate_ == 0) return false;
+        const auto cutoff = now - kRateWindow;
+        while (arrivals_.size() >= 2 && arrivals_[1].at <= cutoff) arrivals_.pop_front();
+        const std::uint64_t before_window = (arrivals_.front().at <= cutoff) ? arrivals_.front().total : 0;
+        return received_ - before_window <=
+               byte_rate_ * kBurstFactor * static_cast<std::uint64_t>(kRateWindow.count()) / 1000ULL;
+    }
+
+    std::size_t AlignedStart(std::size_t from) const {
+        for (std::size_t i = from; i + 4 <= held_.size(); ++i) {
+            const std::size_t len = Mp3FrameInfo(held_.data() + i);
+            if (len < 24) continue;
+            if (i + len + 4 > held_.size() || Mp3FrameInfo(held_.data() + i + len) > 0) return i;
+        }
+        return from;
+    }
+
+    void WriteFromFrameStart(const std::uint8_t* data, std::size_t size) {
+        sync_buf_.insert(sync_buf_.end(), data, data + size);
+        for (std::size_t i = 0; i + 4 <= sync_buf_.size(); ++i) {
+            const std::size_t len = Mp3FrameInfo(sync_buf_.data() + i);
+            if (len < 24) continue;
+            if (i + len + 4 > sync_buf_.size()) return;
+            if (Mp3FrameInfo(sync_buf_.data() + i + len) == 0) continue;
+            out_->Write(sync_buf_.data() + i, sync_buf_.size() - i, generation_);
+            sync_buf_.clear();
+            resync_ = false;
+            return;
+        }
+        if (sync_buf_.size() > kAlignSlack) {
+            sync_buf_.erase(sync_buf_.begin(), sync_buf_.end() - 4);
+        }
+    }
+
+    std::shared_ptr<AudioStreamBuffer> out_;
+    std::uint64_t generation_;
+    std::size_t keep_bytes_;
+    bool holding_;
+    const std::atomic<bool>* finite_{nullptr};
+    std::vector<std::uint8_t> held_;
+    std::deque<Arrival> arrivals_;
+    std::chrono::steady_clock::time_point first_at_{};
+    std::uint64_t received_{0};
+    std::uint64_t skipped_{0};
+    std::uint64_t byte_rate_{0};
+    std::size_t scan_pos_{0};
+    bool resync_{false};
+    std::vector<std::uint8_t> sync_buf_;
+};
+
 // Unified LAME MP3 encoder with resampling, volume scaling, pause handling, and optional 1x pacing
 class Mp3OutputPipeline {
 public:
@@ -427,6 +613,25 @@ public:
             }
         }
 
+        // A paused live source keeps being read and its audio is dropped, so it resumes at the live edge
+        // instead of where it stopped. A paced one (live HLS) is still dropped at real time, keeping the
+        // segments buffered ahead.
+        // The pacing clock starts with the encoder, so audio dropped before it is not paced.
+        if (drop_while_paused_ && !(finite_ && finite_->load(std::memory_order_acquire)) &&
+            pause_flag_.load() && !cancel_flag_.load()) {
+            if (!dropping_) {
+                dropping_ = true;
+                if (gate_) gate_->MarkGap();
+            }
+            decoded_only_frames_ += frame_count;
+            if (external_pcm_frames_) {
+                external_pcm_frames_->store(total_pcm_frames_ + decoded_only_frames_, std::memory_order_release);
+            }
+            if (lame_) PaceOutput(frame_count, sample_rate);
+            return true;
+        }
+        dropping_ = false;
+
         if (!Init(sample_rate, channels)) return false;
 
         // Handle pause state
@@ -523,6 +728,13 @@ public:
     std::uint64_t TotalPcmFrames() const { return total_pcm_frames_ + decoded_only_frames_; }
     float CurrentNormGainDb() const { return norm_gain_db_; }
     void SetCaptureStereoPcmForTesting(std::vector<std::int16_t>* capture) { capture_stereo_pcm_ = capture; }
+    // The encoded output goes through the gate instead of straight to the ring (it must outlive the pipeline).
+    void SetOutputGate(LiveBacklogGate* gate) { gate_ = gate; }
+    // A paused live source is read and dropped, unless its reply turned out to have a length (a file).
+    void SetDropWhilePaused(bool drop, const std::atomic<bool>* finite = nullptr) {
+        drop_while_paused_ = drop;
+        finite_ = finite;
+    }
 
     void FlushAndClose() {
         if (cancel_flag_.load()) {
@@ -545,7 +757,7 @@ private:
             std::array<std::uint8_t, 8192> mp3_buf{};
             int flushed = lame_encode_flush(lame_, mp3_buf.data(), static_cast<int>(mp3_buf.size()));
             if (flushed > 0 && out_buf_) {
-                out_buf_->Write(mp3_buf.data(), static_cast<std::size_t>(flushed), cfg_.buffer_generation);
+                WriteOutput(mp3_buf.data(), static_cast<std::size_t>(flushed));
             }
         }
         lame_close(lame_);
@@ -723,18 +935,26 @@ private:
             static_cast<int>(mp3_out_.size()));
         if (encoded < 0) return false;
         if (encoded > 0 && out_buf_ && !cancel_flag_.load()) {
-            out_buf_->Write(mp3_out_.data(), static_cast<std::size_t>(encoded), cfg_.buffer_generation);
+            WriteOutput(mp3_out_.data(), static_cast<std::size_t>(encoded));
             total_encoded_bytes_ += static_cast<std::uint64_t>(encoded);
             if (!logged_first_write_) {
                 logged_first_write_ = true;
                 auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - run_start_).count();
                 Logger::Instance().Debug(
-                    "First ring buffer write (" + std::to_string(encoded) +
+                    "First encoded MP3 output (" + std::to_string(encoded) +
                     " bytes) at +" + std::to_string(ms) + " ms");
             }
         }
         return true;
+    }
+
+    void WriteOutput(const std::uint8_t* data, std::size_t size) {
+        if (gate_) {
+            gate_->Write(data, size);
+        } else {
+            out_buf_->Write(data, size, cfg_.buffer_generation);
+        }
     }
 
     void PaceOutput(std::size_t emitted_frames, int sample_rate) {
@@ -779,6 +999,10 @@ private:
     float norm_gain_db_{0.0f};
     float limiter_gain_{1.0f};
     std::vector<std::int16_t>* capture_stereo_pcm_{nullptr};
+    LiveBacklogGate* gate_{nullptr};
+    bool drop_while_paused_{false};
+    bool dropping_{false};
+    const std::atomic<bool>* finite_{nullptr};
     std::uint64_t total_pcm_frames_{0};
     std::uint64_t decoded_only_frames_{0};
     double skip_remaining_seconds_{0.0};
@@ -2644,6 +2868,7 @@ struct AudioTranscoder::Impl {
     TrackMetadata metadata;
     TranscoderConfig config;
     std::shared_ptr<AudioStreamBuffer> output_buffer;
+    std::uint32_t paced_lead_ms{0};
 };
 
 AudioTranscoder::AudioTranscoder(
@@ -2657,6 +2882,10 @@ AudioTranscoder::AudioTranscoder(
 }
 
 AudioTranscoder::~AudioTranscoder() = default;
+
+std::uint32_t AudioTranscoder::PacedLeadMs() const {
+    return impl_->paced_lead_ms;
+}
 
 bool AudioTranscoder::Run(
     std::atomic<bool>& cancel_flag,
@@ -2673,19 +2902,32 @@ bool AudioTranscoder::Run(
         // The bytes go to the listeners as they arrive, so a title is due once it arrives plus the delay.
         IcyTitleScheduler icy_titles(cfg.icy_title_callback, std::chrono::milliseconds(cfg.icy_title_delay_ms));
         IcyMetadataStripper icy;
+        LiveBacklogGate gate(impl_->output_buffer, cfg.buffer_generation, IsHlsUrl(meta) ? 0 : cfg.live_backlog_keep_bytes);
         std::uint64_t audio_written = 0;
+        bool dropping = false;
+        // A reply with a length is a file, not a radio: it pauses where it is instead of being dropped.
+        bool finite = false;
         bool ok = HttpClient::StreamGet(
             meta.direct_media_url,
             icy_titles.Enabled() ? WithIcyMetadataRequest(meta.http_headers) : meta.http_headers,
             [&](const std::uint8_t* data, std::size_t size) {
-                while (pause_flag.load() && !cancel_flag.load()) {
+                while (finite && pause_flag.load() && !cancel_flag.load()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
                 if (cancel_flag.load()) return false;
                 icy.Feed(
                     data, size,
                     [&](const std::uint8_t* audio, std::size_t n) {
-                        impl_->output_buffer->Write(audio, n, cfg.buffer_generation);
+                        // While paused the radio keeps being read and its audio dropped, so it resumes live.
+                        if (!finite && pause_flag.load()) {
+                            dropping = true;
+                        } else {
+                            if (dropping) {
+                                gate.MarkGap();
+                                dropping = false;
+                            }
+                            gate.Write(audio, n);
+                        }
                         audio_written += n;
                         return true;
                     },
@@ -2695,14 +2937,19 @@ bool AudioTranscoder::Run(
             },
             cancel_flag,
             out_error,
-            [&](int st, const std::string&, std::int64_t, const HttpClient::HeaderMap& resp_headers) {
+            [&](int st, const std::string&, std::int64_t cl, const HttpClient::HeaderMap& resp_headers) {
                 if (st < 200 || st >= 300) return;
+                if (cl > 0) {
+                    finite = true;
+                    gate.Release(true);
+                }
                 icy.Reset(IcyMetadataStripper::ParseMetaInt(HttpClient::FindHeaderIgnoreCase(resp_headers, "icy-metaint")));
                 if (cfg.icy_stream_callback && icy_titles.Enabled()) {
                     cfg.icy_stream_callback(icy.Active(), HttpClient::FindHeaderIgnoreCase(resp_headers, "icy-name"));
                 }
             });
         if (!cancel_flag.load()) {
+            gate.Release(true);
             impl_->output_buffer->MarkEof(cfg.buffer_generation);
         }
         if (!ok && !cancel_flag.load()) {
@@ -2784,6 +3031,7 @@ bool AudioTranscoder::Run(
         IcyMetadataStripper icy;
         IcyTitleScheduler icy_titles(cfg.icy_title_callback, std::chrono::milliseconds(cfg.icy_title_delay_ms));
         std::atomic<std::uint64_t> icy_audio_pushed{0};
+        std::atomic<bool> finite_source{false};
         std::string dl_error;
         bool hls = IsHlsUrl(current_meta);
         Logger::Instance().Debug(
@@ -2990,6 +3238,7 @@ bool AudioTranscoder::Run(
                                 }
                             } else if (!attempt_is_range && st >= 200 && st < 300 && cl > 0) {
                                 expected_len = cl;
+                                finite_source.store(true, std::memory_order_release);
                                 if (!active_meta.is_live) {
                                     std::uint64_t max_pf = static_cast<std::uint64_t>(
                                         std::clamp<std::uint32_t>(cfg.max_prefetch_mb, 1, 64)) * 1024ULL * 1024ULL;
@@ -3300,7 +3549,26 @@ bool AudioTranscoder::Run(
             return false;
         }
 
-        Mp3OutputPipeline pipeline(cfg, impl_->output_buffer, effective_cancel, pause_flag, volume_percent, run_start, &decoded_pcm_frames);
+        LiveBacklogGate gate(
+            impl_->output_buffer, cfg.buffer_generation,
+            (current_meta.is_live && !hls) ? cfg.live_backlog_keep_bytes : 0);
+        // Live HLS arrives one segment (several seconds) at a time. Written as it comes, a listener who joins
+        // between two segments runs dry before the next one and hears a different point than earlier listeners.
+        // Paced to real time with the lead a channel join gets (live_backlog_keep_bytes), every listener hears a
+        // steady stream at the same point.
+        TranscoderConfig pipe_cfg = cfg;
+        if (current_meta.is_live && hls && !cfg.pace_realtime) {
+            pipe_cfg.pace_realtime = true;
+            if (cfg.live_backlog_keep_bytes > 0 && cfg.target_bitrate_kbps > 0) {
+                pipe_cfg.initial_burst_ms = static_cast<std::uint32_t>(
+                    (static_cast<std::uint64_t>(cfg.live_backlog_keep_bytes) * 8ULL) / cfg.target_bitrate_kbps);
+            }
+        }
+        impl_->paced_lead_ms = pipe_cfg.pace_realtime ? (pipe_cfg.initial_burst_ms > 0 ? pipe_cfg.initial_burst_ms : 6000U) : 0U;
+        Mp3OutputPipeline pipeline(pipe_cfg, impl_->output_buffer, effective_cancel, pause_flag, volume_percent, run_start, &decoded_pcm_frames);
+        gate.SetFiniteFlag(&finite_source);
+        pipeline.SetOutputGate(&gate);
+        pipeline.SetDropWhilePaused(current_meta.is_live, &finite_source);
 
         // Sniff magic bytes from stream head
         std::vector<std::uint8_t> magic;
@@ -3384,6 +3652,7 @@ bool AudioTranscoder::Run(
             pipeline.CloseWithoutFlush();
         } else {
             pipeline.FlushAndClose();
+            gate.Release(true);
             impl_->output_buffer->MarkEof(cfg.buffer_generation);
         }
         final_dl_error = dl_error;

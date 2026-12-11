@@ -270,7 +270,8 @@ private:
         bool& out_security_blocked,
         std::string& out_station_name_utf8,
         const std::atomic<bool>* cancel_flag = nullptr,
-        bool* out_icy_headers = nullptr) const;
+        bool* out_icy_headers = nullptr,
+        bool* out_has_length = nullptr) const;
     bool InspectYtDlpWarnings(const std::string& stderr_text, std::string& out_first_challenge_line) const;
     void MaybeWarnJsChallengeRateLimited() const;
     bool IsCancelled(const std::atomic<bool>* cancel_flag) const;

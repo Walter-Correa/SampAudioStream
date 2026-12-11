@@ -149,6 +149,18 @@ ctest --test-dir build -R core_tests --output-on-failure
 <details>
 <summary>Show the version history</summary>
 
+### 2.5.1 — 11/12/2026
+- **Live Radios Stay Near the Live Edge**:
+  - Many radio servers (Icecast/SHOUTcast) answer a new connection with a burst of past audio, sometimes close to a minute of it. A new live channel used to queue all of it, so a listener connected before the first audio (such as the driver who turns on a vehicle's speakers) heard the radio up to 30 s behind the live edge and behind anyone who joined later. The start of a live radio (not HLS) is now held until the burst is over (it starts about 1.3 s later than before on a radio with a one-minute burst, measured on Hunter FM), and only its newest 48 KB (about 3 s at 128 kbps, the same as a later join) go out. This applies to channels and to personal streams the plugin transcodes, and again after a reconnection.
+  - Live HLS streams (such as YouTube lives) now go out at real time, with the same ~3 s lead as a channel join, instead of one segment at a time. A listener who joined between two segments ran dry until the next one arrived and heard a different point than earlier listeners (on a YouTube live: 7 s of silence in 2 minutes and 12.7 s apart); now the stream is steady and every listener hears the same point.
+  - Pausing a live radio (channel or personal stream) no longer makes it resume where it stopped, behind the live edge by the whole pause: the radio keeps being read and its audio dropped while paused, so it comes back live.
+  - A personal live radio the plugin transcodes comes back near the live edge, like a channel join, after anything that takes it off the player for a while (a sound played over it, a personal mute, a pause, new position or distance options), instead of where the player left it, which put them further behind each time, up to 30 s.
+  - A listener that falls more than 30 s behind now resumes from the start of an MP3 frame instead of the middle of one.
+  - An audio link without an audio extension (a text-to-speech or download link, for example) whose reply has a length and no `icy-*` headers is now played as a file, titled like other files. It used to be treated as a live radio, which with this version would also have cut it to its last seconds.
+- **Names of Live Streams**:
+  - A YouTube live (or another platform live) is now titled with its stream name alone; yt-dlp appends the current date and time to the title of a live stream, and that used to show up on screen and in `OnAudioStreamChannelTrackStart` (for example `lofi hip hop radio 2026-12-11 12:10`).
+  - A platform live pasted without a label into a channel queue now takes that stream name as its label, like a video does, instead of keeping the raw link. Live radios (Icecast/SHOUTcast, HLS links) still keep their link or the label given by the script, since their title is the song playing.
+
 ### 2.5.0 — 07/12/2026
 - **Automatic Reconnection**:
   - When a channel's track fails because of the network (DNS, timeouts, refused or dropped connections, including a live radio dropping mid-stream), the channel waits and tries the same track again (`5`, `15`, `30`, then every `60` s) instead of failing at once, so radios and playlists come back by themselves when a server's connection returns.

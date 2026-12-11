@@ -839,7 +839,11 @@ TrackMetadata ParseTrackJson(const nlohmann::json& root, const std::string& orig
     }
 
     meta.id = JsonStr(*item, "id");
-    meta.title = JsonStr(*item, "title");
+    // yt-dlp appends the current date and time to the title of a live stream; fulltitle is the plain name.
+    meta.title = JsonStr(*item, "fulltitle");
+    if (meta.title.empty()) {
+        meta.title = JsonStr(*item, "title");
+    }
     meta.artist = JsonStr(*item, "artist");
     if (meta.artist.empty()) {
         meta.artist = JsonStr(*item, "uploader");
@@ -1742,10 +1746,12 @@ bool StreamResolver::ProbeDirectHttpAudio(
     bool& out_security_blocked,
     std::string& out_station_name_utf8,
     const std::atomic<bool>* cancel_flag,
-    bool* out_icy_headers) const {
+    bool* out_icy_headers,
+    bool* out_has_length) const {
     out_security_blocked = false;
     out_station_name_utf8.clear();
     if (out_icy_headers) *out_icy_headers = false;
+    if (out_has_length) *out_has_length = false;
     // Shoutcast and Icecast send icy-* headers (icy-name, icy-br...) on every response; file hosts never do.
     auto has_icy_headers = [](const HttpClient::HeaderMap& headers) {
         for (const auto& kv : headers) {
@@ -1765,6 +1771,12 @@ bool StreamResolver::ProbeDirectHttpAudio(
             out_station_name_utf8 = CleanIcyStationNameUtf8(
                 HttpClient::FindHeaderIgnoreCase(resp.headers, "icy-name"));
             if (out_icy_headers) *out_icy_headers = has_icy_headers(resp.headers);
+            if (out_has_length) {
+                // A file has a length; a radio is endless and sends none.
+                const std::string len = HttpClient::FindHeaderIgnoreCase(resp.headers, "content-length");
+                *out_has_length = !len.empty() && len.find_first_not_of("0123456789 ") == std::string::npos &&
+                                  len.find_first_of("123456789") != std::string::npos;
+            }
             return true;
         }
     }
@@ -1775,6 +1787,7 @@ bool StreamResolver::ProbeDirectHttpAudio(
     std::string get_ct;
     std::string get_station_name;
     bool get_icy_headers = false;
+    bool get_has_length = false;
     std::string sample_bytes;
     std::string probe_err;
 
@@ -1791,13 +1804,15 @@ bool StreamResolver::ProbeDirectHttpAudio(
         },
         cancel_flag ? *cancel_flag : local_cancel,
         probe_err,
-        [&](int st, const std::string& ct, std::int64_t, const HttpClient::HeaderMap& resp_headers) {
+        [&](int st, const std::string& ct, std::int64_t cl, const HttpClient::HeaderMap& resp_headers) {
             get_status = st;
             get_ct = ToLower(ct);
             if (st >= 200 && st < 300) {
                 get_station_name = CleanIcyStationNameUtf8(
                     HttpClient::FindHeaderIgnoreCase(resp_headers, "icy-name"));
                 get_icy_headers = has_icy_headers(resp_headers);
+                // A server that honours the byte range, or gives a length, serves a file.
+                get_has_length = (st == 206) || cl > 0;
             }
         },
         4000);
@@ -1811,6 +1826,7 @@ bool StreamResolver::ProbeDirectHttpAudio(
         if (IsAudioContentType(get_ct) || HasAudioStreamMagic(sample_bytes)) {
             out_station_name_utf8 = std::move(get_station_name);
             if (out_icy_headers) *out_icy_headers = get_icy_headers;
+            if (out_has_length) *out_has_length = get_has_length;
             return true;
         }
     }
@@ -1943,6 +1959,8 @@ ResolveResult StreamResolver::ResolveUncached(const std::string& url_or_query, c
             std::string probed_ct;
             std::string probed_station_name;
             bool probed_audio = false;
+            bool probed_icy_headers = false;
+            bool probed_has_length = false;
             bool security_blocked = false;
 
             if (!looks_playlist && IsKnownDirectAudioExtension(url_or_query)) {
@@ -1984,7 +2002,9 @@ ResolveResult StreamResolver::ResolveUncached(const std::string& url_or_query, c
             }
 
             if (!looks_playlist) {
-                probed_audio = ProbeDirectHttpAudio(url_or_query, probed_ct, security_blocked, probed_station_name, cancel_flag);
+                probed_audio = ProbeDirectHttpAudio(
+                    url_or_query, probed_ct, security_blocked, probed_station_name, cancel_flag,
+                    &probed_icy_headers, &probed_has_length);
                 if (security_blocked) {
                     res.error = ErrorCode::InvalidUrl;
                     res.error_message = "URL not allowed";
@@ -2026,7 +2046,9 @@ ResolveResult StreamResolver::ResolveUncached(const std::string& url_or_query, c
             }
 
             if (probed_audio) {
-                const bool direct_file = IsDirectAudioFileUrl(url_or_query);
+                // A link without an audio extension is a radio unless the reply shows a file: a length and no
+                // icy-* headers (a text-to-speech or download link, for example).
+                const bool direct_file = IsDirectAudioFileUrl(url_or_query) || (!probed_icy_headers && probed_has_length);
                 res.success = true;
                 res.source_type = SourceType::DirectAudio;
                 res.metadata.original_url = url_or_query;

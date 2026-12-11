@@ -1,6 +1,6 @@
 # Complete API Reference
 
-Exhaustive technical reference for **`SampAudioStream.inc`** (`v2.5.0`), covering all **91 `SA_*` natives**, **2 hooked standard natives**, **21 callbacks**, **6 enums**, and constants.
+Exhaustive technical reference for **`SampAudioStream.inc`** (`v2.5.1`), covering all **91 `SA_*` natives**, **2 hooked standard natives**, **21 callbacks**, **6 enums**, and constants.
 
 ---
 
@@ -39,7 +39,7 @@ native bool:SA_PlayAudioStreamSoundForPlayer(playerid, const sound[], Float:posX
 ```
 Plays a short sound effect (alert, notification, jingle, UI or gameplay sound such as an achievement) from `audio.sound_dir` for a single player. `sound` is a path relative to that folder (`"radio_off.mp3"` or one subfolder level such as `"alerts/siren.mp3"`; `\` is accepted as separator), validated with the same strict containment rules as the music library.
 * **No transcoding:** the file is read once into a shared in-memory cache of up to `32 MB` (re-read when it changes on disk; the least recently used files leave the cache first) and served as-is from `/f/<code>` with `Content-Length`, so it starts immediately and uses no transcoder slot. Only formats the client decodes by itself are accepted: `.mp3`, `.ogg` (Vorbis) and `.wav`, up to `5 MB`. Volume follows the file itself (no volume parameter) and no on-screen stream text is sent.
-* **Plays above everything, then resumes:** the sound takes priority over personal, channel, range and global sources (`OnPlayerAudioStreamSourceChange` reports `SA_SOURCE_SOUND`). It ends `500 ms` after the file's own length, counted from the client's download request (or the length plus `5 s` when the client never requests it), and the player goes back to the source it had before: a channel or radio continues live and an interrupted transcoded personal stream resumes where it was cut. A new sound for the same player replaces the current one. A direct link sent through the hooked `PlayAudioStreamForPlayer` while a sound plays waits for the sound to end, and a transcoded personal track does not count as finished while the player cannot hear it. Sound files stay out of the music library, and `SA_StopAudioStreamForPlayer` does not cut a playing sound.
+* **Plays above everything, then resumes:** the sound takes priority over personal, channel, range and global sources (`OnPlayerAudioStreamSourceChange` reports `SA_SOURCE_SOUND`). It ends `500 ms` after the file's own length, counted from the client's download request (or the length plus `5 s` when the client never requests it), and the player goes back to the source it had before: a channel or radio continues live and an interrupted transcoded personal stream resumes where it was cut (a transcoded personal live radio comes back near the live edge instead, like a channel join). A new sound for the same player replaces the current one. A direct link sent through the hooked `PlayAudioStreamForPlayer` while a sound plays waits for the sound to end, and a transcoded personal track does not count as finished while the player cannot hear it. Sound files stay out of the music library, and `SA_StopAudioStreamForPlayer` does not cut a playing sound.
 * Respects `SA_SetPlayerAudioStreamMuted(playerid, true, true)` (returns `false` while personal audio is muted).
 * **Returns:** `true` when the sound was sent, `false` if the player is not connected, the file is missing, unsupported, larger than `5 MB` or invalid (a warning with the reason is logged), or the plugin is not ready.
 
@@ -69,7 +69,7 @@ Pauses (`true`) or resumes (`false`) the personal audio stream owned by `playeri
 native SA_PauseAudioStream(streamid, bool:pause);
 ```
 Pauses (`true`) or resumes (`false`) any active stream (`personal` or `global`) by `streamid`.
-* **Transcoded global/personal:** Pausing snapshots `paused_offset` and stops active listeners; unpausing reconciles all in-range listeners using `?resume=paused_offset` and refreshes completion deadlines. Players entering range while paused stay silent until unpaused.
+* **Transcoded global/personal:** Pausing snapshots `paused_offset` and stops active listeners; unpausing reconciles all in-range listeners using `?resume=paused_offset` and refreshes completion deadlines. Players entering range while paused stay silent until unpaused. A live radio keeps being read while paused, its audio dropped, so it resumes near the live edge rather than at `paused_offset`.
 * **Passthrough streams:** Pausing stops playback for active listeners; unpausing re-dispatches the direct stream URL (live streams resume at live position; direct files restart from the beginning).
 * **Returns:** `1` on success (including pausing an already-paused stream), `0` if `streamid` does not exist or has already stopped/errored/finished.
 
@@ -246,7 +246,7 @@ Clears the queue and stops current playback on `channelid` (listeners remain sub
 ```pawn
 native SA_PauseChannelAudioStream(channelid, bool:pause);
 ```
-Pauses (`true`) or resumes (`false`) playback on `channelid`. Pausing while a track is finishing or switching to the next one keeps the pause on the next queued track until it is resumed with `pause = false`.
+Pauses (`true`) or resumes (`false`) playback on `channelid`. Pausing while a track is finishing or switching to the next one keeps the pause on the next queued track until it is resumed with `pause = false`. A live radio keeps being read while paused, its audio dropped, so it resumes at the live edge instead of where it stopped.
 
 ### `SA_SetChannelAudioStreamVolume`
 ```pawn
@@ -366,7 +366,7 @@ Reads the `0`-based `index` entry from `channelid`'s queued URL/query list.
 ```pawn
 native SA_GetAudioStreamChannelQueueLabel(channelid, index, label[], label_len = sizeof(label), bool:original = false);
 ```
-Reads the friendly display label for the `0`-based `index` queue entry on `channelid` (for example, `Artist - Title` from scripts or the entry title populated by `SA_QueueChannelAudioStreamPlaylist`). Entries added without a label (such as pasted links) with `SA_QueueChannelAudioStream`, `SA_InsertAudioStreamChannelQueue` or `SA_ReplaceAudioStreamChannelQueue` take the real track title in the background as soon as it is resolved, usually within a few seconds (`2.4.0`, live radios excluded); otherwise they take it the first time they start playing. With `original = true` (`2.4.0`) it returns the label the entry had before it was renamed with `SA_SetAudioStreamChannelQueueLabel` (the current label when it was never renamed). `label` may be empty (`""`) if no label was supplied yet or if the channel was restored from an older JSON without `label_hex`.
+Reads the friendly display label for the `0`-based `index` queue entry on `channelid` (for example, `Artist - Title` from scripts or the entry title populated by `SA_QueueChannelAudioStreamPlaylist`). Entries added without a label (such as pasted links) with `SA_QueueChannelAudioStream`, `SA_InsertAudioStreamChannelQueue` or `SA_ReplaceAudioStreamChannelQueue` take the real track title in the background as soon as it is resolved, usually within a few seconds (`2.4.0`, live radios excluded; platform lives such as YouTube lives are named by their stream name, without the date and time yt-dlp appends to live titles); otherwise they take it the first time they start playing. With `original = true` (`2.4.0`) it returns the label the entry had before it was renamed with `SA_SetAudioStreamChannelQueueLabel` (the current label when it was never renamed). `label` may be empty (`""`) if no label was supplied yet or if the channel was restored from an older JSON without `label_hex`.
 * **Returns:** `1` if the channel and index are valid (even when `label` is empty), `0` if `channelid` does not exist or `index` is out of range.
 
 ### `SA_SetAudioStreamChannelQueueLabel`
@@ -997,8 +997,8 @@ public OnAudioStreamChannelLiveTitleChange(channelid, const title[])
 ```pawn
 #define SAMPAUDIOSTREAM_VERSION_MAJOR  (2)
 #define SAMPAUDIOSTREAM_VERSION_MINOR  (5)
-#define SAMPAUDIOSTREAM_VERSION_PATCH  (0)
-#define SAMPAUDIOSTREAM_VERSION_STRING "2.5.0"
+#define SAMPAUDIOSTREAM_VERSION_PATCH  (1)
+#define SAMPAUDIOSTREAM_VERSION_STRING "2.5.1"
 
 #define INVALID_AUDIO_STREAM_ID  (-1)
 #define INVALID_AUDIO_CHANNEL_ID (-1)

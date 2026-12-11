@@ -18272,6 +18272,625 @@ void TestRound79InlineIcyTitles() {
     std::cout << "[PASS] TestRound79InlineIcyTitles\n";
 }
 
+void TestRound80LiveBurstSkipped() {
+    // Loopback live radio (16 kHz mono WAV, 32000 bytes/s) that answers like Icecast with a large burst-on-connect:
+    // 20 s of past audio at once, then real time. The channel output is 128 kbps MP3 (16000 bytes/s).
+    const std::string wav = BuildTestWavBytes(16000, 60000);
+    const std::size_t kBurstBytes = 20 * 32000;
+    // An 8 s clip behind a link without an audio extension, served like a file (with its length).
+    const std::string clip = BuildTestWavBytes(16000, 8000);
+    asio::io_context io;
+    asio::ip::tcp::acceptor acceptor(io, asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+    const unsigned short port = acceptor.local_endpoint().port();
+    const std::string base = "http://127.0.0.1:" + std::to_string(port);
+    std::atomic<bool> stop_srv{false};
+    std::atomic<int> stream_gets{0};
+    std::mutex workers_mtx;
+    std::vector<std::thread> workers;
+    std::thread srv_thread([&]() {
+        while (!stop_srv.load()) {
+            asio::error_code ec;
+            acceptor.non_blocking(true, ec);
+            auto sock = std::make_shared<asio::ip::tcp::socket>(io);
+            acceptor.accept(*sock, ec);
+            if (ec == asio::error::would_block || ec == asio::error::try_again) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            if (ec) break;
+            ConfigureTestSocketTimeouts(*sock);
+            std::lock_guard<std::mutex> wlk(workers_mtx);
+            workers.emplace_back([sock, &wav, &clip, &stop_srv, &stream_gets, kBurstBytes]() {
+                asio::error_code rec;
+                asio::streambuf sbuf;
+                asio::read_until(*sock, sbuf, "\r\n\r\n", rec);
+                if (rec) return;
+                std::string req{asio::buffers_begin(sbuf.data()), asio::buffers_end(sbuf.data())};
+                std::transform(req.begin(), req.end(), req.begin(),
+                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                const bool is_head = req.rfind("head ", 0) == 0;
+                const bool has_range = req.find("\r\nrange:") != std::string::npos;
+                asio::error_code wec;
+                if (req.find(" /clip") != std::string::npos) {
+                    std::string cresp = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
+                                        std::to_string(clip.size()) + "\r\nConnection: close\r\n\r\n";
+                    if (!is_head) cresp += clip;
+                    asio::write(*sock, asio::buffer(cresp), wec);
+                    return;
+                }
+                std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nicy-name: Burst FM\r\nConnection: close\r\n\r\n";
+                if (is_head || has_range) {
+                    if (!is_head) resp += wav.substr(0, 2048);
+                    asio::write(*sock, asio::buffer(resp), wec);
+                    return;
+                }
+                stream_gets.fetch_add(1);
+                resp += wav.substr(0, kBurstBytes);
+                asio::write(*sock, asio::buffer(resp), wec);
+                std::size_t apos = kBurstBytes;
+                while (!wec && apos < wav.size() && !stop_srv.load()) {
+                    const std::size_t n = std::min<std::size_t>(6400, wav.size() - apos);
+                    asio::write(*sock, asio::buffer(wav.data() + apos, n), wec);
+                    apos += n;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+            });
+        }
+    });
+
+    PluginConfig cfg;
+    cfg.bind_ip = "127.0.0.1";
+    cfg.public_ip = "127.0.0.1";
+    cfg.http_port = "0";
+    cfg.auto_download_extractor = false;
+    cfg.allow_private_network_urls = true;
+    cfg.mp3_bitrate_kbps = 128;
+    cfg.live_title_poll_seconds = 30;
+    auto wait_until = [](AudioEngine& engine, int seconds, const std::function<bool()>& done) {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        while (std::chrono::steady_clock::now() < dl) {
+            engine.Tick();
+            if (done()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        return done();
+    };
+
+    MockPlatformHost host;
+    host.players = {{1, {0.0f, 0.0f, 0.0f}, 0, 0}, {2, {0.0f, 0.0f, 0.0f}, 0, 0}};
+    host.player_names = {{1, "Alice"}, {2, "Bob"}};
+    AudioEngine engine(host, cfg);
+    TEST_CHECK(engine.Initialize());
+
+    TEST_PHASE("1. A listener connected before the first audio gets only the newest seconds of a radio's burst");
+    {
+        const ChannelId ch = engine.CreateChannel("Burst", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        TEST_CHECK(ch != INVALID_CHANNEL_ID);
+        TEST_CHECK(engine.JoinChannel(1, ch));
+        TEST_CHECK(engine.PlayChannel(ch, base + "/radio"));
+        std::string path;
+        TEST_CHECK(wait_until(engine, 10, [&]() {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            for (const auto& ev : host.events) {
+                const auto p = ev.url.find("/c/");
+                if (ev.play && ev.player_id == 1 && p != std::string::npos) path = ev.url.substr(p);
+            }
+            return !path.empty();
+        }));
+
+        // Body bytes in the first 3 s after the first one: the burst alone would be ~320000 (20 s of MP3).
+        std::atomic<std::size_t> body_3s{0};
+        std::atomic<bool> got_first{false};
+        std::thread listener([&]() {
+            asio::io_context lio;
+            asio::ip::tcp::socket lsock(lio);
+            asio::error_code lec;
+            lsock.connect({asio::ip::address_v4::loopback(), engine.GetHttpPort()}, lec);
+            if (lec) return;
+            ConfigureTestSocketTimeouts(lsock, 8000);
+            const std::string lreq = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            asio::write(lsock, asio::buffer(lreq), lec);
+            std::string head;
+            std::array<char, 4096> lbuf{};
+            std::size_t body = 0;
+            std::chrono::steady_clock::time_point first_at{};
+            while (!lec) {
+                const std::size_t n = lsock.read_some(asio::buffer(lbuf), lec);
+                std::size_t body_n = n;
+                if (head.find("\r\n\r\n") == std::string::npos) {
+                    head.append(lbuf.data(), n);
+                    const auto hend = head.find("\r\n\r\n");
+                    if (hend == std::string::npos) continue;
+                    body_n = head.size() - (hend + 4);
+                }
+                if (body_n == 0) continue;
+                const auto now = std::chrono::steady_clock::now();
+                if (!got_first.load()) {
+                    first_at = now;
+                    got_first.store(true);
+                }
+                if (now - first_at > std::chrono::seconds(3)) break;
+                body += body_n;
+                body_3s.store(body);
+            }
+        });
+        const bool listened = wait_until(engine, 15, [&]() { return got_first.load(); });
+        TEST_CHECK(listened);
+        if (listened) wait_until(engine, 4, []() { return false; });
+        if (listener.joinable()) listener.join();
+        std::cout << "[INFO] listener body bytes in the first 3 s: " << body_3s.load() << "\n";
+        TEST_CHECK(body_3s.load() >= 40000);
+        TEST_CHECK(body_3s.load() <= 140000);
+        TEST_CHECK(engine.GetChannelState(ch) == StreamState::Playing);
+        TEST_CHECK(stream_gets.load() == 1);
+        TEST_CHECK(engine.StopChannel(ch));
+        TEST_CHECK(engine.LeaveChannel(1));
+    }
+
+    TEST_PHASE("2. A paused live channel resumes at the live edge, not where it stopped");
+    {
+        const ChannelId ch = engine.CreateChannel("Paused", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        TEST_CHECK(ch != INVALID_CHANNEL_ID);
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            host.events.clear();
+        }
+        TEST_CHECK(engine.JoinChannel(1, ch));
+        TEST_CHECK(engine.PlayChannel(ch, base + "/radio"));
+        std::string path;
+        TEST_CHECK(wait_until(engine, 10, [&]() {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            for (const auto& ev : host.events) {
+                const auto p = ev.url.find("/c/");
+                if (ev.play && ev.player_id == 1 && p != std::string::npos) path = ev.url.substr(p);
+            }
+            return !path.empty();
+        }));
+
+        // Arrival time of every body chunk, read until stop.
+        std::mutex arr_mtx;
+        std::vector<std::pair<std::chrono::steady_clock::time_point, std::size_t>> arrivals;
+        std::atomic<bool> stop_listener{false};
+        std::thread listener([&]() {
+            asio::io_context lio;
+            asio::ip::tcp::socket lsock(lio);
+            asio::error_code lec;
+            lsock.connect({asio::ip::address_v4::loopback(), engine.GetHttpPort()}, lec);
+            if (lec) return;
+            ConfigureTestSocketTimeouts(lsock, 9000);
+            const std::string lreq = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            asio::write(lsock, asio::buffer(lreq), lec);
+            std::string head;
+            std::array<char, 4096> lbuf{};
+            while (!lec && !stop_listener.load()) {
+                const std::size_t n = lsock.read_some(asio::buffer(lbuf), lec);
+                std::size_t body_n = n;
+                if (head.find("\r\n\r\n") == std::string::npos) {
+                    head.append(lbuf.data(), n);
+                    const auto hend = head.find("\r\n\r\n");
+                    if (hend == std::string::npos) continue;
+                    body_n = head.size() - (hend + 4);
+                }
+                if (body_n == 0) continue;
+                std::lock_guard<std::mutex> alk(arr_mtx);
+                arrivals.emplace_back(std::chrono::steady_clock::now(), body_n);
+            }
+        });
+        TEST_CHECK(wait_until(engine, 10, [&]() {
+            std::lock_guard<std::mutex> alk(arr_mtx);
+            return !arrivals.empty();
+        }));
+        wait_until(engine, 3, []() { return false; });
+        TEST_CHECK(engine.PauseChannel(ch, true));
+        wait_until(engine, 5, []() { return false; });
+        const auto t_unpause = std::chrono::steady_clock::now();
+        TEST_CHECK(engine.PauseChannel(ch, false));
+        wait_until(engine, 3, []() { return false; });
+        stop_listener.store(true);
+        if (listener.joinable()) listener.join();
+        std::size_t after_unpause = 0;
+        {
+            std::lock_guard<std::mutex> alk(arr_mtx);
+            for (const auto& a : arrivals) {
+                if (a.first >= t_unpause && a.first < t_unpause + std::chrono::milliseconds(1500)) after_unpause += a.second;
+            }
+        }
+        // Real time is ~24000 bytes in 1.5 s; the 5 s held back while paused would add ~80000 at once.
+        std::cout << "[INFO] body bytes in the first 1.5 s after unpausing: " << after_unpause << "\n";
+        TEST_CHECK(after_unpause > 0);
+        TEST_CHECK(after_unpause <= 50000);
+        TEST_CHECK(engine.GetChannelState(ch) == StreamState::Playing);
+        TEST_CHECK(engine.StopChannel(ch));
+        TEST_CHECK(engine.LeaveChannel(1));
+    }
+
+    TEST_PHASE("3. A personal live stream comes back near the live edge after a mute, not where it stopped");
+    {
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            host.events.clear();
+        }
+        StreamOptions popts;
+        popts.volume = 90.0f; // Below 100 the plugin transcodes the radio instead of handing its link to the client.
+        const StreamId sid = engine.PlayAudioStreamForPlayer(2, base + "/radio", popts);
+        TEST_CHECK(sid != INVALID_STREAM_ID);
+        TEST_CHECK(wait_until(engine, 10, [&]() {
+            TrackMetadata meta;
+            StreamState st{};
+            return engine.GetStreamInfo(sid, meta, st) && st == StreamState::Playing;
+        }));
+        wait_until(engine, 7, []() { return false; });
+        TEST_CHECK(engine.SetPlayerAudioStreamMuted(2, true, true));
+        PumpEngineTicks(engine, 4);
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            host.events.clear();
+        }
+        TEST_CHECK(engine.SetPlayerAudioStreamMuted(2, false));
+        PumpEngineTicks(engine, 4);
+        std::string url;
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            for (const auto& ev : host.events) {
+                if (ev.play && ev.player_id == 2 && ev.url.find("/s/") != std::string::npos) url = ev.url;
+            }
+        }
+        TEST_CHECK(!url.empty());
+        const auto rpos = url.find("resume=");
+        const std::uint64_t resume = (rpos == std::string::npos) ? 0 : std::strtoull(url.c_str() + rpos + 7, nullptr, 10);
+        // After ~7 s of 16000 bytes/s the newest audio minus 48 KB is past byte 50000; resuming where the
+        // player stopped would be byte 0 here, since no client ever read the stream.
+        std::cout << "[INFO] personal live stream resumes at byte " << resume << "\n";
+        TEST_CHECK(resume >= 30000);
+        TEST_CHECK(engine.StopAudioStream(sid));
+    }
+
+    TEST_PHASE("4. A positioned personal live stream is not sent again while the player keeps listening");
+    {
+        StreamOptions popts;
+        popts.volume = 90.0f;
+        popts.use_position = true;
+        popts.position = {0.0f, 0.0f, 0.0f};
+        popts.distance = 50.0f;
+        const StreamId sid = engine.PlayAudioStreamForPlayer(2, base + "/radio", popts);
+        TEST_CHECK(sid != INVALID_STREAM_ID);
+        TEST_CHECK(wait_until(engine, 10, [&]() {
+            TrackMetadata meta;
+            StreamState st{};
+            return engine.GetStreamInfo(sid, meta, st) && st == StreamState::Playing;
+        }));
+        wait_until(engine, 2, []() { return false; });
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            host.events.clear();
+        }
+        // The spatial check runs every 200 ms; the newest audio keeps moving, but the stream must not restart.
+        wait_until(engine, 6, []() { return false; });
+        int replays = 0;
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            for (const auto& ev : host.events) {
+                if (ev.play && ev.player_id == 2) ++replays;
+            }
+        }
+        std::cout << "[INFO] positioned personal live stream sent again " << replays << " times in 6 s\n";
+        TEST_CHECK(replays == 0);
+        TEST_CHECK(engine.StopAudioStream(sid));
+    }
+
+    TEST_PHASE("5. A file behind a link without an audio extension plays whole, not cut like a radio burst");
+    {
+        const ChannelId ch = engine.CreateChannel("Clip", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        TEST_CHECK(ch != INVALID_CHANNEL_ID);
+        {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            host.events.clear();
+        }
+        TEST_CHECK(engine.JoinChannel(1, ch));
+        TEST_CHECK(engine.PlayChannel(ch, base + "/clip"));
+        std::string path;
+        TEST_CHECK(wait_until(engine, 10, [&]() {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            for (const auto& ev : host.events) {
+                const auto p = ev.url.find("/c/");
+                if (ev.play && ev.player_id == 1 && p != std::string::npos) path = ev.url.substr(p);
+            }
+            return !path.empty();
+        }));
+        std::atomic<std::size_t> body_total{0};
+        std::atomic<bool> done{false};
+        std::thread listener([&]() {
+            asio::io_context lio;
+            asio::ip::tcp::socket lsock(lio);
+            asio::error_code lec;
+            lsock.connect({asio::ip::address_v4::loopback(), engine.GetHttpPort()}, lec);
+            if (!lec) {
+                ConfigureTestSocketTimeouts(lsock, 4000);
+                const std::string lreq = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+                asio::write(lsock, asio::buffer(lreq), lec);
+                std::string head;
+                std::array<char, 4096> lbuf{};
+                while (!lec) {
+                    const std::size_t n = lsock.read_some(asio::buffer(lbuf), lec);
+                    std::size_t body_n = n;
+                    if (head.find("\r\n\r\n") == std::string::npos) {
+                        head.append(lbuf.data(), n);
+                        const auto hend = head.find("\r\n\r\n");
+                        if (hend == std::string::npos) continue;
+                        body_n = head.size() - (hend + 4);
+                    }
+                    body_total.fetch_add(body_n);
+                }
+            }
+            done.store(true);
+        });
+        wait_until(engine, 25, [&]() { return done.load(); });
+        if (listener.joinable()) listener.join();
+        // 8 s at 128 kbps is ~128000 bytes; cut like a radio burst it would be the last 48 KB.
+        std::cout << "[INFO] file without an audio extension: " << body_total.load() << " body bytes\n";
+        TEST_CHECK(body_total.load() >= 100000);
+        engine.StopChannel(ch);
+        engine.DestroyChannel(ch);
+    }
+
+    engine.Shutdown();
+
+    TEST_PHASE("6. Live HLS goes out at real time, not one segment at a time");
+    {
+        // 4 s MPEG-TS segments of MP3 frames (128 kbps, 44.1 kHz: 417 bytes and ~26 ms each); a new one every 4 s.
+        std::vector<std::uint8_t> frame(417, 0x00);
+        frame[0] = 0xFF;
+        frame[1] = 0xFB;
+        frame[2] = 0x90;
+        frame[3] = 0x64;
+        std::vector<std::uint8_t> pes = {0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x00, 0x00};
+        for (int f = 0; f < 153; ++f) pes.insert(pes.end(), frame.begin(), frame.end());
+        std::vector<std::uint8_t> seg;
+        for (std::size_t off = 0, idx = 0; off < pes.size(); ++idx) {
+            std::array<std::uint8_t, 188> pkt{};
+            pkt.fill(0xFF);
+            pkt[0] = 0x47;
+            pkt[1] = (idx == 0 ? 0x41 : 0x01);
+            pkt[2] = 0x00;
+            const std::size_t rem = pes.size() - off;
+            if (rem >= 184) {
+                pkt[3] = static_cast<std::uint8_t>(0x10 | (idx & 0x0F));
+                std::memcpy(pkt.data() + 4, pes.data() + off, 184);
+                off += 184;
+            } else {
+                const std::uint8_t adapt_len = static_cast<std::uint8_t>(183 - rem);
+                pkt[3] = static_cast<std::uint8_t>(0x30 | (idx & 0x0F));
+                pkt[4] = adapt_len;
+                if (adapt_len > 0) pkt[5] = 0x00;
+                std::memcpy(pkt.data() + 5 + adapt_len, pes.data() + off, rem);
+                off += rem;
+            }
+            seg.insert(seg.end(), pkt.begin(), pkt.end());
+        }
+
+        asio::io_context hio;
+        asio::ip::tcp::acceptor hacc(hio, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+        const std::uint16_t hport = hacc.local_endpoint().port();
+        std::atomic<bool> hstop{false};
+        const auto t_srv = std::chrono::steady_clock::now();
+        std::thread hsrv([&]() {
+            while (!hstop.load()) {
+                asio::error_code ec;
+                hacc.non_blocking(true, ec);
+                asio::ip::tcp::socket sock(hio);
+                hacc.accept(sock, ec);
+                if (ec == asio::error::would_block || ec == asio::error::try_again) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
+                }
+                if (ec) break;
+                sock.non_blocking(false, ec);
+                ConfigureTestSocketTimeouts(sock);
+                asio::streambuf sbuf;
+                asio::read_until(sock, sbuf, "\r\n\r\n", ec);
+                if (ec) continue;
+                std::string req(asio::buffers_begin(sbuf.data()), asio::buffers_end(sbuf.data()));
+                std::string body;
+                std::string ct = "video/mp2t";
+                if (req.find(" /live.m3u8") != std::string::npos) {
+                    const int newest = 2 + static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - t_srv).count() / 4);
+                    std::ostringstream pl;
+                    pl << "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:" << (newest - 2) << "\n";
+                    for (int n = newest - 2; n <= newest; ++n) pl << "#EXTINF:4.0,\n/seg_" << n << ".ts\n";
+                    body = pl.str();
+                    ct = "application/vnd.apple.mpegurl";
+                } else {
+                    body.assign(seg.begin(), seg.end());
+                }
+                const std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: " + ct + "\r\nContent-Length: " +
+                                        std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
+                asio::write(sock, asio::buffer(hdr + body), ec);
+                sock.close(ec);
+            }
+        });
+
+        HttpClient::SetSecurityPolicy(HttpSecurityPolicy{true, "127.0.0.1", "", 0});
+        TrackMetadata meta;
+        meta.direct_media_url = "http://127.0.0.1:" + std::to_string(hport) + "/live.m3u8";
+        meta.container_ext = "m3u8";
+        meta.is_live = true;
+        TranscoderConfig tcfg;
+        tcfg.pace_realtime = false;
+        tcfg.hls_poll_interval_ms = 1000;
+        auto buf = std::make_shared<AudioStreamBuffer>(1024 * 1024);
+        std::atomic<bool> cancel{false}, pause{false};
+        std::atomic<float> vol{100.0f};
+        std::thread run([&]() {
+            std::string err;
+            ErrorCode ec = ErrorCode::None;
+            AudioTranscoder tr(meta, tcfg, buf);
+            tr.Run(cancel, pause, vol, err, &ec);
+        });
+        // Bytes written in each 0.5 s step for 11 s. Output is 128 kbps: 16000 bytes/s, 8000 per step.
+        std::vector<std::uint64_t> samples;
+        for (int i = 0; i <= 22; ++i) {
+            samples.push_back(buf->TotalWritten());
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        cancel.store(true);
+        if (run.joinable()) run.join();
+
+        // Started paused and kept paused for 8 s, it must play right away once unpaused, not wait out the pause.
+        auto pbuf = std::make_shared<AudioStreamBuffer>(1024 * 1024);
+        std::atomic<bool> pcancel{false}, ppause{true};
+        std::thread prun([&]() {
+            std::string err;
+            ErrorCode ec = ErrorCode::None;
+            AudioTranscoder tr(meta, tcfg, pbuf);
+            tr.Run(pcancel, ppause, vol, err, &ec);
+        });
+        std::this_thread::sleep_for(std::chrono::seconds(8));
+        const std::uint64_t at_unpause = pbuf->TotalWritten();
+        ppause.store(false);
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        const std::uint64_t after_unpause = pbuf->TotalWritten() - at_unpause;
+        pcancel.store(true);
+        if (prun.joinable()) prun.join();
+        std::cout << "[INFO] live HLS started paused: " << at_unpause << " bytes while paused, " << after_unpause
+                  << " bytes in the first 3 s after unpausing\n";
+        TEST_CHECK(at_unpause == 0);
+        TEST_CHECK(after_unpause >= 40000);
+
+        hstop.store(true);
+        if (hsrv.joinable()) hsrv.join();
+
+        std::uint64_t first_audio_step = samples.size();
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            if (samples[i] > 0) {
+                first_audio_step = i;
+                break;
+            }
+        }
+        TEST_CHECK(first_audio_step + 10 < samples.size());
+        std::uint64_t max_step = 0;
+        for (std::size_t i = first_audio_step + 2; i < samples.size(); ++i) {
+            max_step = std::max<std::uint64_t>(max_step, samples[i] - samples[i - 1]);
+        }
+        const std::uint64_t total = samples.back() - samples[first_audio_step];
+        const double seconds = 0.5 * static_cast<double>(samples.size() - 1 - first_audio_step);
+        std::cout << "[INFO] live HLS: largest 0.5 s step after the start " << max_step << " bytes, "
+                  << total << " bytes in " << seconds << " s\n";
+        // Unpaced, the three 4 s segments land at once (~190000 bytes) and then 64000 every 4 s. A step may
+        // catch up after a scheduler delay, hence the margin over the nominal 8000.
+        TEST_CHECK(samples[first_audio_step] <= 80000);
+        TEST_CHECK(max_step <= 24000);
+        TEST_CHECK(total >= static_cast<std::uint64_t>(seconds * 16000.0 * 0.8));
+    }
+    stop_srv.store(true);
+    if (srv_thread.joinable()) srv_thread.join();
+    {
+        std::lock_guard<std::mutex> wlk(workers_mtx);
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+    }
+    std::cout << "[PASS] TestRound80LiveBurstSkipped\n";
+}
+
+void TestRound81LiveStreamNames() {
+    // A pasted YouTube live takes its stream name (without the date and time yt-dlp appends to live titles) as the
+    // queue entry label; live sources without a stream name of their own (generic extractor) stay unlabeled.
+    std::error_code fec;
+    const std::filesystem::path temp_dir = std::filesystem::temp_directory_path() / "sampaudiostream_r81_test";
+    std::filesystem::remove_all(temp_dir, fec);
+    std::filesystem::create_directories(temp_dir / "bin", fec);
+#ifdef _WIN32
+    const std::filesystem::path fake_ext = temp_dir / "bin" / "yt-dlp.exe";
+#else
+    const std::filesystem::path fake_ext = temp_dir / "bin" / "yt-dlp";
+#endif
+    {
+        std::ofstream ofs(fake_ext, std::ios::binary);
+        ofs << std::string(128 * 1024, 'x');
+    }
+#ifndef _WIN32
+    std::filesystem::permissions(fake_ext, std::filesystem::perms::owner_exec, std::filesystem::perm_options::add, fec);
+#endif
+    PluginConfig c;
+    c.bind_ip = "127.0.0.1";
+    c.public_ip = "127.0.0.1";
+    c.http_port = "0";
+    c.base_dir = temp_dir.string();
+    c.bin_dir = (temp_dir / "bin").string();
+    c.auto_download_extractor = false;
+    c.auto_update_extractor = false;
+    c.enable_js_runtime = false;
+    c.allow_private_network_urls = true;
+    c.pawn_text_encoding = "utf8";
+    {
+        MockPlatformHost host;
+        AudioEngine engine(host, c);
+        TEST_CHECK(engine.Initialize());
+        TEST_CHECK(engine.BinariesForTesting().WaitUntilSettled(std::chrono::seconds(2)));
+        engine.ResolverForTesting().SetYtDlpTestHook([](
+            const std::vector<std::string>& args,
+            std::string& out_stdout,
+            std::string&,
+            int,
+            const std::atomic<bool>*) {
+            const std::string target = args.empty() ? std::string() : args.back();
+            if (target.find("R81LIVE0001") != std::string::npos) {
+                out_stdout = R"({"id":"R81LIVE0001","title":"Lofi Radio 2026-12-11 12:10","fulltitle":"Lofi Radio",)"
+                             R"("is_live":true,"live_status":"is_live","extractor_key":"Youtube",)"
+                             R"("url":"http://127.0.0.1:9/live.m3u8","ext":"mp4","protocol":"m3u8_native"})";
+            } else if (target.find("R81VOD00001") != std::string::npos) {
+                out_stdout = R"({"id":"R81VOD00001","title":"Plain Video","is_live":false,"extractor_key":"Youtube",)"
+                             R"("duration":30,"url":"http://127.0.0.1:9/v.m4a","ext":"m4a"})";
+            } else {
+                out_stdout = R"({"id":"gen","title":"stream","is_live":true,"extractor_key":"Generic",)"
+                             R"("url":"http://127.0.0.1:9/stream","ext":"mp3"})";
+            }
+            return true;
+        });
+        const ChannelId cid = engine.CreateChannel("R81 Radio", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        TEST_CHECK(cid != INVALID_CHANNEL_ID);
+        TEST_CHECK(engine.QueueChannel(cid, "http://127.0.0.1:9/seed.mp3", "", "Seed"));
+        TEST_CHECK(engine.QueueChannel(cid, "https://www.youtube.com/watch?v=R81LIVE0001"));
+        TEST_CHECK(engine.QueueChannel(cid, "https://www.youtube.com/watch?v=R81VOD00001"));
+        TEST_CHECK(engine.QueueChannel(cid, "https://example.invalid/r81_generic_live"));
+        auto find_label = [&](const std::string& needle) -> std::string {
+            ChannelInfo ci{};
+            if (!engine.GetChannelInfo(cid, ci)) return "?";
+            for (std::size_t i = 0; i < static_cast<std::size_t>(ci.queue_count); ++i) {
+                std::string u, l;
+                if (engine.GetChannelQueueItem(cid, i, u) && u.find(needle) != std::string::npos) {
+                    engine.GetChannelQueueItemLabel(cid, i, l);
+                    return l;
+                }
+            }
+            return "?";
+        };
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            engine.Tick();
+            if (find_label("R81LIVE0001") == "Lofi Radio" && find_label("R81VOD00001") == "Plain Video") break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        // Give the generic entry's resolve the same time before checking that it stayed unlabeled.
+        for (int i = 0; i < 25; ++i) {
+            engine.Tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const std::string live_label = find_label("R81LIVE0001");
+        const std::string vod_label = find_label("R81VOD00001");
+        const std::string gen_label = find_label("r81_generic_live");
+        std::cout << "[R81] live label='" << live_label << "' vod label='" << vod_label << "' generic label='"
+                  << gen_label << "'\n";
+        TEST_CHECK(live_label == "Lofi Radio");
+        TEST_CHECK(vod_label == "Plain Video");
+        TEST_CHECK(gen_label.empty());
+        engine.Shutdown();
+    }
+    std::filesystem::remove_all(temp_dir, fec);
+    std::cout << "[PASS] TestRound81LiveStreamNames\n";
+}
+
 int main(int argc, char** argv) {
     int child_exit_code = 0;
     if (TryHandleChildMode(argc, argv, child_exit_code)) {
@@ -18382,6 +19001,8 @@ int main(int argc, char** argv) {
     RUN_TEST(TestRound77HttpPortList);
     RUN_TEST(TestRound78ChannelReconnect);
     RUN_TEST(TestRound79InlineIcyTitles);
+    RUN_TEST(TestRound80LiveBurstSkipped);
+    RUN_TEST(TestRound81LiveStreamNames);
     g_tests_done.store(true, std::memory_order_release);
     if (watchdog_thread.joinable()) watchdog_thread.join();
     std::cout << "All core unit tests passed!\n";

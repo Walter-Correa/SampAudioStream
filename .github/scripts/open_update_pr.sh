@@ -3,6 +3,7 @@
 # Commits every modified tracked file on a new branch, opens a pull request and starts the Build
 # workflow on it.
 # When RELEASE_LABEL is set, the pull request gets that label (created if missing).
+# OWNER and OWNER_ID (the repository owner's login and id) author the commit.
 # Skips when a pull request from the same prefix is still open, or when the branch already exists
 # (a pull request closed without merging; delete the branch to get it again).
 set -euo pipefail
@@ -20,8 +21,8 @@ if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
 fi
 
 base=$(git rev-parse --abbrev-ref HEAD)
-git config user.name "github-actions[bot]"
-git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+git config user.name "$OWNER"
+git config user.email "$OWNER_ID+$OWNER@users.noreply.github.com"
 git switch -c "$branch"
 git add -u
 git commit -F "$message"

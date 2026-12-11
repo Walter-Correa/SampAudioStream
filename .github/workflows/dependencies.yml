@@ -46,6 +46,8 @@ jobs:
           BRANCH: ${{ steps.check.outputs.pr_branch }}
           TITLE: ${{ steps.check.outputs.pr_title }}
           RELEASE_LABEL: ${{ steps.check.outputs.needs_release == 'true' && 'needs release' || '' }}
+          OWNER: ${{ github.repository_owner }}
+          OWNER_ID: ${{ github.repository_owner_id }}
         run: >
           bash .github/scripts/open_update_pr.sh deps/update- "$BRANCH" "$TITLE"
           "$RUNNER_TEMP/pr.md" "$RUNNER_TEMP/commit.txt"
