@@ -357,7 +357,7 @@ struct JsRuntimeAsset {
 };
 
 constexpr const char* kPinnedQuickJsVersion = "v0.18.0";
-constexpr const char* kPinnedDenoVersion = "v2.9.8";
+constexpr const char* kPinnedDenoVersion = "v2.9.9";
 
 struct DenoRuntimeAsset {
     bool supported{false};
@@ -386,8 +386,8 @@ DenoRuntimeAsset GetDenoRuntimeAsset(int supported_override) {
     return {
         true,
         "deno-x86_64-pc-windows-msvc.zip",
-        "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-pc-windows-msvc.zip",
-        "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf"
+        "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip",
+        "efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade"
     };
 #else
     switch (arch) {
@@ -395,23 +395,23 @@ DenoRuntimeAsset GetDenoRuntimeAsset(int supported_override) {
             return {
                 true,
                 "deno-x86_64-unknown-linux-gnu.zip",
-                "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-unknown-linux-gnu.zip",
-                "e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609"
+                "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-unknown-linux-gnu.zip",
+                "96d071a7efe3104f3aab665ea4cfd7be8268a9b0e1ecdb4648b0108da91dd909"
             };
         case HostArch::Arm64:
             return {
                 true,
                 "deno-aarch64-unknown-linux-gnu.zip",
-                "https://github.com/denoland/deno/releases/download/v2.9.8/deno-aarch64-unknown-linux-gnu.zip",
-                "d49596c20b9788cf8f5d8ddf644103d4bde56ed239753f0bdb92ba9361d51905"
+                "https://github.com/denoland/deno/releases/download/v2.9.9/deno-aarch64-unknown-linux-gnu.zip",
+                "038787cef2029b4c8260abfea17bbfd7b7af2d62e023d4d629d0006848c36df1"
             };
         default:
             if (supported_override == 1) {
                 return {
                     true,
                     "deno-x86_64-unknown-linux-gnu.zip",
-                    "https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-unknown-linux-gnu.zip",
-                    "e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609"
+                    "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-unknown-linux-gnu.zip",
+                    "96d071a7efe3104f3aab665ea4cfd7be8268a9b0e1ecdb4648b0108da91dd909"
                 };
             }
             return {};

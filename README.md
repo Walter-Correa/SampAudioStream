@@ -149,6 +149,10 @@ ctest --test-dir build -R core_tests --output-on-failure
 <details>
 <summary>Show the version history</summary>
 
+### Unreleased
+- **Updated JS Runtimes** (used by `yt-dlp` for YouTube):
+  - Deno v2.9.8 → v2.9.9.
+
 ### 2.5.1 — 11/12/2026
 - **Live Radios Stay Near the Live Edge**:
   - Many radio servers (Icecast/SHOUTcast) answer a new connection with a burst of past audio, sometimes close to a minute of it. A new live channel used to queue all of it, so a listener connected before the first audio (such as the driver who turns on a vehicle's speakers) heard the radio up to 30 s behind the live edge and behind anyone who joined later. The start of a live radio (not HLS) is now held until the burst is over (it starts about 1.3 s later than before on a radio with a one-minute burst, measured on Hunter FM), and only its newest 48 KB (about 3 s at 128 kbps, the same as a later join) go out. This applies to channels and to personal streams the plugin transcodes, and again after a reconnection.
