@@ -9730,7 +9730,7 @@ void TestRound42HttpDiagnosticsAndDenoRuntime() {
             return true;
         });
         bm.SetDenoHealthCheckHookForTesting([](const std::string&, std::string& out_ver, std::string&) {
-            out_ver = "2.9.8";
+            out_ver = BinaryManager::PinnedDenoVersionForTesting();
             return true;
         });
 
@@ -9811,7 +9811,7 @@ void TestRound42HttpDiagnosticsAndDenoRuntime() {
         c.js_runtime = "quickjs";
         BinaryManager bm_fqjs(c);
         bm_fqjs.SetDenoSupportedOverrideForTesting(1);
-        bm_fqjs.SetDenoHealthCheckHookForTesting([](const std::string&, std::string& v, std::string&) { v = "2.9.8"; return true; });
+        bm_fqjs.SetDenoHealthCheckHookForTesting([](const std::string&, std::string& v, std::string&) { v = BinaryManager::PinnedDenoVersionForTesting(); return true; });
         ThreadPool pool2(1);
         bm_fqjs.InitializeAsync(pool2);
         TEST_CHECK(bm_fqjs.WaitUntilSettled(std::chrono::seconds(2)));
@@ -9931,7 +9931,7 @@ void TestRound42HttpDiagnosticsAndDenoRuntime() {
         bm.SetDenoSupportedOverrideForTesting(1);
         write_fake_deno(bm.GetDenoPath());
         bm.SetDenoHealthCheckHookForTesting([](const std::string&, std::string& ver, std::string&) {
-            ver = "2.9.8";
+            ver = BinaryManager::PinnedDenoVersionForTesting();
             return true;
         });
 
@@ -10120,7 +10120,7 @@ void TestRound43WarningsUpgradeAndHealthTimeout() {
         BinaryManager bm(cfg);
         bm.SetDenoSupportedOverrideForTesting(1);
         bm.SetDenoHealthCheckHookForTesting([](const std::string&, std::string& ver, std::string&) {
-            ver = "2.9.8";
+            ver = BinaryManager::PinnedDenoVersionForTesting();
             return true;
         });
         ThreadPool pool(1);
@@ -10203,7 +10203,7 @@ void TestRound43WarningsUpgradeAndHealthTimeout() {
         BinaryManager bm(cfg);
         bm.SetDenoSupportedOverrideForTesting(1);
         bm.SetDenoHealthCheckHookForTesting([](const std::string&, std::string& ver, std::string&) {
-            ver = "2.9.8";
+            ver = BinaryManager::PinnedDenoVersionForTesting();
             return true;
         });
         ThreadPool pool(1);
@@ -10324,7 +10324,7 @@ void TestRound43WarningsUpgradeAndHealthTimeout() {
         BinaryManager bm(cfg);
         bm.SetDenoSupportedOverrideForTesting(1);
         bm.SetDenoHealthCheckHookForTesting([&](const std::string&, std::string& ver, std::string&) {
-            ver = upgraded.load() ? "2.9.8" : "2.5.0";
+            ver = upgraded.load() ? BinaryManager::PinnedDenoVersionForTesting() : "2.5.0";
             return true;
         });
         bm.SetDenoDownloadHookForTesting([&](const std::string& exe_p, const std::string&, const std::atomic<bool>*, std::string&) {
@@ -10357,7 +10357,7 @@ void TestRound43WarningsUpgradeAndHealthTimeout() {
         TEST_CHECK(bm.WaitForBackgroundProvisioningForTesting(std::chrono::seconds(3)));
         TEST_CHECK(dl_calls.load() == 1);
         TEST_CHECK(bm.IsDenoReady());
-        TEST_CHECK(bm.GetDenoVersion() == "2.9.8");
+        TEST_CHECK(bm.GetDenoVersion() == BinaryManager::PinnedDenoVersionForTesting());
         pool.Stop();
     }
 
@@ -10389,7 +10389,7 @@ void TestRound43WarningsUpgradeAndHealthTimeout() {
             while (!allow_bg_probe.load() && std::chrono::steady_clock::now() < dl) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
-            ver = "2.9.8";
+            ver = BinaryManager::PinnedDenoVersionForTesting();
             return true;
         });
         bm.SetDenoDownloadHookForTesting([&](const std::string&, const std::string&, const std::atomic<bool>*, std::string&) {
@@ -10531,7 +10531,7 @@ void TestRound44DenoTimeoutNotPermanent() {
             });
             bm2.SetDenoHealthCheckHookForTesting([&](const std::string&, std::string& ver, std::string&) {
                 health_calls.fetch_add(1);
-                ver = "2.9.8";
+                ver = BinaryManager::PinnedDenoVersionForTesting();
                 return true;
             });
             ThreadPool p2(1);
@@ -10571,7 +10571,7 @@ void TestRound44DenoTimeoutNotPermanent() {
                 err = "Extractor timed out";
                 return false;
             }
-            ver = "2.9.8";
+            ver = BinaryManager::PinnedDenoVersionForTesting();
             return true;
         });
         ThreadPool pool(1);
@@ -10580,7 +10580,7 @@ void TestRound44DenoTimeoutNotPermanent() {
         TEST_CHECK(bm.WaitForBackgroundProvisioningForTesting(std::chrono::seconds(3)));
         TEST_CHECK(health_calls.load() == 2);
         TEST_CHECK(bm.IsDenoReady());
-        TEST_CHECK(bm.GetDenoVersion() == "2.9.8");
+        TEST_CHECK(bm.GetDenoVersion() == BinaryManager::PinnedDenoVersionForTesting());
         pool.Stop();
     }
 
@@ -10972,7 +10972,7 @@ void TestRound46VerboseYtDlpPortraitDumpAndEnvDiag() {
         BinaryManager bm(cfg);
         bm.SetDenoSupportedOverrideForTesting(1);
         bm.SetDenoHealthCheckHookForTesting([](const std::string&, std::string& ver, std::string&) {
-            ver = "2.9.8";
+            ver = BinaryManager::PinnedDenoVersionForTesting();
             return true;
         });
         ThreadPool pool(1);

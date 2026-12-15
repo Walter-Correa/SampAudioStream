@@ -35,8 +35,9 @@ constexpr const char* kPinnedDenoVersion = "v2.9.8";
 
 `yt-dlp` updates itself on servers, but these pins only change with a plugin release. When a `yt-dlp` release raises the minimum runtime version, servers keep failing until a new plugin version ships.
 
-- Follow the [`yt-dlp` release notes](https://github.com/yt-dlp/yt-dlp/releases) for JS runtime (EJS) requirements.
-- `dependencies.yml` opens a pull request with the new pins and the changelog line (see section 3); review it, test, merge and release.
+- `yt-dlp` declares the oldest runtime it accepts in `yt_dlp/utils/_jsruntime.py` (`MIN_SUPPORTED_VERSION` for Deno; any version for QuickJS-ng today). Every week `dependencies.yml` reads that file from the latest `yt-dlp` release, the one servers download, and opens a pull request with the new pins and the changelog line only when a pin falls below that minimum (see section 3); review it, test, merge and release right away. A newer runtime that `yt-dlp` does not require opens nothing and is only printed in the run log.
+- If `yt-dlp` renames that file or changes how it checks the version, the weekly run fails with a message naming the check: update `YTDLP_CHECKS` in `.github/scripts/check_dependencies.py`.
+- To move a pin without a requirement (a security fix in Deno, for example), run the script by hand with `--force Deno=vX.Y.Z` and open the pull request yourself.
 
 ### 2.2 Platform behaviour handled in our own code
 
@@ -119,7 +120,7 @@ If a release run fails after that commit, run it again with **auto**: it publish
 
 | Change | Release? |
 | :--- | :--- |
-| Deno / QuickJS-ng pull request | **Yes**. Labelled **needs release**. Not urgent unless `yt-dlp` requires that runtime version. |
+| Deno / QuickJS-ng pull request | **Yes, right away**. Labelled **needs release**. It is only opened when the latest `yt-dlp` requires a newer runtime, so YouTube can fail on servers until it ships. |
 | open.mp SDK pull request with `OMP_VERSION_SUPPORTED` changed | **Yes**, before servers update to an open.mp version built with it. Labelled **needs release**. |
 | open.mp / SA-MP SDK pull request without ABI change | No. It goes out with the next release. |
 | Library update (from the issue) | **Yes**. Nothing breaks while it waits; prioritize security fixes. |
@@ -143,7 +144,7 @@ Several changes can wait in `### Unreleased` and go out in one release.
 | :--- | :--- | :--- |
 | Build, tests and release packaging (Windows and Linux) | `build.yml` on every push and pull request; `release.yml` started by hand: sets the version, turns `### Unreleased` into its changelog, builds and publishes. | Run the release and pick auto, patch, minor or major (2.7). |
 | GitHub Actions versions | By hand. The workflows use each action by its major version (`actions/checkout@v7`), which already brings its fixes; GitHub warns in the workflow runs for months before it retires an old major version. | When a run warns or fails over an action version, raise it in `.github/workflows/*.yml` and run it again. |
-| Deno / QuickJS-ng pins and platform SDKs (`cmake/sdk-pins.txt`) | `dependencies.yml` (weekly, Monday 06:00 UTC, or by hand from the Actions tab) runs `.github/scripts/check_dependencies.py`. Runtime updates rewrite the version constant, every download URL and every SHA-256 hash (computed from the downloaded asset and cross-checked with GitHub's asset digest); SDK updates move the pin to the new upstream commit and check the open.mp component ABI. Everything found goes into one `deps/update-*` pull request that also writes its changelog line under `### Unreleased`, is labelled **needs release** when servers need it (with how urgent it is), and starts the Build workflow on its branch. Only one such pull request is open at a time. | Read the release notes / compare link, wait for the build, test YouTube playback (or the latest open.mp server), merge; release when labelled. |
+| Deno / QuickJS-ng pins and platform SDKs (`cmake/sdk-pins.txt`) | `dependencies.yml` (weekly, Monday 06:00 UTC, or by hand from the Actions tab) runs `.github/scripts/check_dependencies.py`. Runtimes are updated only when the latest `yt-dlp` release requires a newer version than the pin (its `yt_dlp/utils/_jsruntime.py` minimum); the update rewrites the version constant, every download URL and every SHA-256 hash (computed from the downloaded asset and cross-checked with GitHub's asset digest); SDK updates move the pin to the new upstream commit and check the open.mp component ABI. Everything found goes into one `deps/update-*` pull request that also writes its changelog line under `### Unreleased`, is labelled **needs release** when servers need it (with how urgent it is), and starts the Build workflow on its branch. Only one such pull request is open at a time. | Read the release notes / compare link, wait for the build, test YouTube playback (or the latest open.mp server), merge; release when labelled. |
 | Libraries in `cmake/Dependencies.cmake` | The same weekly run keeps one open issue, **"Pinned library updates available"**, listing newer upstream releases (section 2.3) and which version to release them in; it closes the issue when everything matches. | Review the changes (security first), update by hand and release. |
 
 **One-time setup:** Settings → Actions → General → Workflow permissions → enable **"Allow GitHub Actions to create and approve pull requests"**. Without it the update pull request cannot be opened (the library issue still works).

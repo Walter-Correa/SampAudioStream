@@ -800,6 +800,10 @@ void BinaryManager::SetDenoHealthCheckHookForTesting(DenoHealthTestHook hook) {
     deno_health_hook_ = std::move(hook);
 }
 
+std::string BinaryManager::PinnedDenoVersionForTesting() {
+    return StripLeadingV(kPinnedDenoVersion);
+}
+
 ActiveJsRuntime BinaryManager::SelectJsRuntime() {
     ActiveJsRuntime out;
     if (!config_.enable_js_runtime) {

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Checks pinned dependencies against their upstream versions.
 
-- JS runtimes (Deno, QuickJS-ng) pinned in src/extractor/binary_manager.cpp: when a newer
-  release exists, rewrites the version constant, every download URL and every SHA-256 hash
-  (computed from the downloaded asset and cross-checked with GitHub's asset digest).
+- JS runtimes (Deno, QuickJS-ng) pinned in src/extractor/binary_manager.cpp: only when the latest
+  yt-dlp release (the one servers download) requires a newer version than the pin, read from the
+  minimum it declares in yt_dlp/utils/_jsruntime.py, moves the pin to the latest runtime release and
+  rewrites the version constant, every download URL and every SHA-256 hash (computed from the
+  downloaded asset and cross-checked with GitHub's asset digest). A newer runtime that yt-dlp does
+  not require is only printed in the run log.
 - Platform SDKs pinned in cmake/sdk-pins.txt: moves each pin to the upstream HEAD commit and
   flags open.mp component ABI changes (OMP_VERSION_SUPPORTED).
 - Libraries pinned in cmake/Dependencies.cmake: reports newer releases only (tags, or the
@@ -39,6 +42,15 @@ RUNTIMES = [
 ]
 
 SAFE_TAG = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+
+YTDLP_REPO = 'yt-dlp/yt-dlp'
+YTDLP_JSRUNTIME = 'yt_dlp/utils/_jsruntime.py'
+# Where each runtime's "supported=" check lives in yt_dlp/utils/_jsruntime.py: the class, and the
+# text it follows inside that class (QuickJS-ng shares its class with the original QuickJS).
+YTDLP_CHECKS = {
+    'Deno': ('DenoJsRuntime', ''),
+    'QuickJS-ng': ('QuickJsRuntime', 'if is_ng:'),
+}
 
 
 def request(url):
@@ -79,23 +91,86 @@ def git_ls_remote(url, options=(), patterns=()):
 
 # ---------------------------------------------------------------- JS runtimes
 
-def update_runtimes(source, forced, check_only):
-    """Returns (new_source, report_lines, changes) where changes = [(name, old, new)]."""
+def ytdlp_minimums(jsruntime_file=None):
+    """Returns (yt-dlp tag, {runtime name: (operator, version tuple)}): the oldest runtime version the
+    latest yt-dlp release accepts, as its yt_dlp/utils/_jsruntime.py checks it. Fails when the file
+    no longer has the expected shape, rather than guessing."""
+    if jsruntime_file:
+        tag, text = 'local file', read(jsruntime_file)
+    else:
+        tag = api('repos/%s/releases/latest' % YTDLP_REPO)['tag_name']
+        if not SAFE_TAG.match(tag):
+            sys.exit('yt-dlp: unexpected tag name %r' % tag)
+        with request('https://raw.githubusercontent.com/%s/%s/%s' % (YTDLP_REPO, tag, YTDLP_JSRUNTIME)) as r:
+            text = r.read().decode('utf-8')
+    minimums = {}
+    for name, (cls, after) in YTDLP_CHECKS.items():
+        where = 'yt-dlp %s %s, %s' % (tag, YTDLP_JSRUNTIME, cls)
+        block = re.search(r'^class ' + cls + r'\b.*?(?=^class |\Z)', text, re.M | re.S)
+        if not block:
+            sys.exit('%s: class not found; update YTDLP_CHECKS in this script' % where)
+        body = block.group(0)
+        if after:
+            if after not in body:
+                sys.exit('%s: "%s" not found; update YTDLP_CHECKS in this script' % (where, after))
+            body = body[body.index(after):]
+        check = re.search(r'supported\s*=\s*vt\s*(>=|>)\s*(self\.MIN_SUPPORTED_VERSION|\([\d,\s]*\))', body)
+        if not check:
+            sys.exit('%s: version check not recognized; update YTDLP_CHECKS in this script' % where)
+        op, value = check.groups()
+        if value.startswith('self.'):
+            const = re.search(r'MIN_SUPPORTED_VERSION\s*=\s*(\([\d,\s]*\))', block.group(0))
+            if not const:
+                sys.exit('%s: MIN_SUPPORTED_VERSION not found' % where)
+            value = const.group(1)
+        version = tuple(int(x) for x in re.findall(r'\d+', value))
+        if not version:
+            sys.exit('%s: empty minimum version' % where)
+        minimums[name] = (op, version)
+    return tag, minimums
+
+
+def meets(version, minimum):
+    op, required = minimum
+    return version > required if op == '>' else version >= required
+
+
+def describe_minimum(minimum):
+    op, required = minimum
+    text = '.'.join(str(x) for x in required)
+    return ('newer than %s' % text) if op == '>' else ('%s or newer' % text)
+
+
+def update_runtimes(source, forced, check_only, ytdlp_tag, minimums):
+    """Returns (new_source, report_lines, changes, required) where changes = [(name, old, new)] and required
+    says whether yt-dlp requires any of them. A runtime changes
+    only when yt-dlp requires a newer version than the pin (or it is forced, for testing)."""
     lines = []
     changes = []
+    forced_only = []
     for name, repo, constant in RUNTIMES:
         m = re.search(r'\b' + constant + r' = "([^"]+)"', source)
         if not m:
             sys.exit('%s not found in binary_manager.cpp' % constant)
         current = m.group(1)
+        minimum = minimums[name]
+        required = 'yt-dlp %s requires %s %s' % (ytdlp_tag, name, describe_minimum(minimum))
 
         release = api('repos/%s/releases/%s' % (repo, ('tags/' + forced[name]) if name in forced else 'latest'))
         latest = release['tag_name']
         if not SAFE_TAG.match(latest):
             sys.exit('%s: unexpected tag name %r' % (name, latest))
-        if name not in forced and version_key(latest) <= version_key(current):
-            lines.append('- %s `%s` is up to date.' % (name, current))
+        if meets(version_key(current), minimum):
+            if name in forced:
+                required = 'forced with --force; ' + required.replace('requires', 'accepts')
+                forced_only.append(name)
+        if name not in forced and meets(version_key(current), minimum):
+            newer = ('; `%s` is available but not required' % latest
+                     if version_key(latest) > version_key(current) else '')
+            print('%s `%s` meets the minimum (%s)%s.' % (name, current, required, newer))
             continue
+        if not meets(version_key(latest), minimum):
+            sys.exit('%s: %s, but the latest release is %s' % (name, required, latest))
 
         url_re = re.compile(
             r'"https://github\.com/' + re.escape(repo) + r'/releases/download/([^/"]+)/([^"]+)",(\s*)"([0-9a-f]{64})"')
@@ -107,7 +182,7 @@ def update_runtimes(source, forced, check_only):
                 sys.exit('%s: URL pinned to %s but %s is %s' % (name, u.group(1), constant, current))
 
         if check_only:
-            lines.append('- %s `%s` → `%s` available (check only).' % (name, current, latest))
+            lines.append('- %s `%s` → `%s` (%s; check only).' % (name, current, latest, required))
             changes.append((name, current, latest))
             continue
 
@@ -130,9 +205,10 @@ def update_runtimes(source, forced, check_only):
         source = url_re.sub(repl, source)
         source = source.replace('%s = "%s"' % (constant, current), '%s = "%s"' % (constant, latest), 1)
         changes.append((name, current, latest))
-        lines.append('- %s `%s` → `%s` ([release notes](https://github.com/%s/releases/tag/%s)); %d asset(s) re-hashed.'
-                     % (name, current, latest, repo, latest, len(hashes)))
-    return source, lines, changes
+        lines.append('- %s `%s` → `%s` (%s; [release notes](https://github.com/%s/releases/tag/%s)); %d asset(s) re-hashed.'
+                     % (name, current, latest, required, repo, latest, len(hashes)))
+    required = [c for c in changes if c[0] not in forced_only]
+    return source, lines, changes, bool(required)
 
 
 # ---------------------------------------------------------------- libraries
@@ -345,12 +421,17 @@ def main():
     ap.add_argument('--commit-message', default=None)
     ap.add_argument('--check-only', action='store_true', help='report only; do not download or rewrite')
     ap.add_argument('--force', action='append', default=[], metavar='NAME=TAG',
-                    help='use this release instead of the latest (testing), e.g. QuickJS-ng=v0.18.0')
+                    help='update to this release even when yt-dlp does not require it (testing), '
+                         'e.g. QuickJS-ng=v0.18.0')
+    ap.add_argument('--jsruntime-file', default=None,
+                    help='read the yt-dlp minimums from this copy of yt_dlp/utils/_jsruntime.py (testing)')
     args = ap.parse_args()
     forced = dict(f.split('=', 1) for f in args.force)
 
+    ytdlp_tag, minimums = ytdlp_minimums(args.jsruntime_file)
     source = read(BINARY_MANAGER)
-    new_source, runtime_lines, runtime_changes = update_runtimes(source, forced, args.check_only)
+    new_source, runtime_lines, runtime_changes, runtime_required = update_runtimes(source, forced, args.check_only,
+                                                                 ytdlp_tag, minimums)
     if new_source != source:
         write(BINARY_MANAGER, new_source)
 
@@ -376,11 +457,14 @@ def main():
         notice += ['> [!IMPORTANT]',
                    '> **Needs a release to reach servers.** The changelog line is already in the `%s` section '
                    'of README.md. After merging, %s' % (UNRELEASED, RELEASE_HOW)]
-        if runtime_changes:
-            notice += ['>', '> **Urgency:** not urgent by itself. Servers keep working with the current runtimes. '
-                       'It becomes urgent when the `yt-dlp` release notes say this runtime version (or newer) is '
-                       'required: until a release ships, YouTube playback can fail on servers (direct links and '
-                       'radios keep working).']
+        if runtime_changes and not runtime_required:
+            notice += ['>', '> **Urgency (JS runtime):** not urgent. The pin was moved by hand with `--force`; the latest '
+                       '`yt-dlp` release still accepts the runtimes pinned in the released plugin.']
+        elif runtime_changes:
+            notice += ['>', '> **Urgency (JS runtime): release as soon as it is tested.** The latest `yt-dlp` release, '
+                       'which servers download on their own, requires a newer runtime than the one pinned in the '
+                       'released plugin: until a release ships, YouTube playback can fail on servers (direct links '
+                       'and radios keep working).']
         if abi_changed:
             notice += ['>', '> **Urgency (open.mp ABI):** servers on their current open.mp version and SA-MP servers '
                        'keep working. Release before servers update to an open.mp version built with this SDK: '
@@ -393,8 +477,9 @@ def main():
     sections = []
     if runtime_changes:
         sections += ['### JS runtimes (`src/extractor/binary_manager.cpp`)', '', *runtime_lines, '',
-                     'URLs and SHA-256 hashes were recomputed from the release assets. Before merging: check the '
-                     'release notes for breaking changes, wait for the Build workflow started on this branch, and '
+                     'The minimum comes from `%s` in the latest `yt-dlp` release. URLs and SHA-256 hashes were '
+                     'recomputed from the release assets. Before merging: check the release notes for breaking '
+                     'changes,' % YTDLP_JSRUNTIME + ' wait for the Build workflow started on this branch, and '
                      'test YouTube playback on a server.', '']
     if sdk_changes:
         sections += ['### Platform SDKs (`cmake/sdk-pins.txt`)', '', *sdk_lines, '',

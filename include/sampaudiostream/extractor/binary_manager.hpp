@@ -103,6 +103,8 @@ public:
     void SetDenoHealthCheckHookForTesting(DenoHealthTestHook hook);
     void SetPostDownloadRetryDelayMsForTesting(int delay_ms);
     bool WaitForBackgroundProvisioningForTesting(std::chrono::milliseconds timeout) const;
+    // Pinned Deno version without the leading "v" (for example "2.9.8"), as the health check reports it.
+    static std::string PinnedDenoVersionForTesting();
 
 private:
     void MarkSettled();
