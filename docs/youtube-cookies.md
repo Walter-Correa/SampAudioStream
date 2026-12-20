@@ -17,6 +17,12 @@ While YouTube does not challenge the server, **SampAudioStream never touches bro
    2. **Chromium-based browsers** (Chrome, Edge, Brave, Chromium, Vivaldi, Opera — newest cookie database first per browser)
 4. **If none succeed:** fires `SA_ERR_AUTH_REQUIRED` (`10`) to Pawn callbacks and logs a rate-limited `Warn` (at most once every 10 minutes, even with `logging.debug` off) explaining what to do.
 
+After a failed search, the plugin waits **30 minutes** before trying every browser again. During that wait it still checks, on each blocked request, whether the cookies of a browser profile changed (a new login, for example). If so, it tries only the profiles that changed, at most **once per minute**. **You never need to restart the server after signing in.** While nothing changes, blocked requests fail right away, without extra calls to YouTube.
+
+An unavailable or age-restricted video never makes the plugin give up a login that works: only that video fails.
+
+Scripts can be told when the login stops working and when it is back, to warn the staff for example: see [`OnAudioStreamLoginChange`](api-reference.md#onaudiostreamloginchange).
+
 ---
 
 ## Recommended Browser: Firefox (and Account Safety)
@@ -34,7 +40,10 @@ While YouTube does not challenge the server, **SampAudioStream never touches bro
 4. Make sure your SA-MP or open.mp server runs under the **same OS user** that owns that Firefox profile (and **not** as `root` on Linux):
    * Check the running server user: `ps -eo user,comm | grep -Ei "omp-server|samp03svr"`
    * If it runs as `root` while your Firefox profile is under a regular user (e.g. `admindks`), change ownership of the server folder (`sudo chown -R <user>:<user> <server_dir>`) and start the server directly as `<user>` without `sudo` (remove `sudo` from any startup script, or set `User=<user>` and `Group=<user>` in your `systemd` service unit).
-5. Done — on the next YouTube bot challenge, **SampAudioStream** automatically finds the Firefox profile, pins it for the rest of the session, and logs an `Info` message naming the browser and profile.
+5. Done — on the next YouTube bot challenge, **SampAudioStream** automatically finds the Firefox profile, pins it for the rest of the session, and logs an `Info` message naming the browser and profile. If the plugin had already tried that browser and failed, the new login is used on the next blocked video, in about a minute, without restarting the server.
+   * **Firefox can stay open.** The plugin also reads the cookies that Firefox has not saved to `cookies.sqlite` yet. The profile itself is never changed.
+   * **Login not picked up after a minute?** Check that the account is signed in at `youtube.com` in that same profile and that the server runs as the same OS user (step 4). Then play another video.
+   * **A playlist channel that stopped** because of the missing login keeps its track and position. After you sign in, it plays again when a player joins it (at most one try per minute) or after a server restart. Players already in the channel need to leave and join again, or someone can play a track. Channels without a playlist always need a new play or queue.
 
 ---
 
@@ -55,7 +64,7 @@ While YouTube does not challenge the server, **SampAudioStream never touches bro
   * Browser fallback: `YouTube challenged this server's IP; using cookies from Firefox (profile: ...). The account logged in there is used for YouTube requests; a secondary account is recommended.`
 * **Maintenance:**
   * *Path B (`cookies.txt`):* Exported cookies expire after a few weeks; when the `Warn` returns, repeat the private-window export and overwrite `scriptfiles/SampAudioStream/cookies.txt`.
-  * *Path A (Firefox):* Cookies renew naturally as long as the profile stays signed in.
+  * *Path A (Firefox):* Cookies renew naturally as long as the profile stays signed in. If the session is signed out, sign in again and play another video: the change is noticed in about a minute (or, when no browser cookies changed, every browser is tried again after 30 minutes). No restart is needed.
 * **Security:** Both `cookies.txt` and browser profile directories grant access to that Google account. **Never share them publicly or commit them to Git.**
 * **Disable automatic browser cookie discovery:** Set `extractor.cookies_from_browser` to `"off"` (`extractor.cookies_from_browser` in `scriptfiles/SampAudioStream/config.json` for SA-MP, or `sampaudiostream.extractor.cookies_from_browser` in `config.json` for open.mp).
 * **If nothing works:** Datacenter IPs can sometimes be hard-blocked even with valid cookies; if challenges persist with a fresh `cookies.txt` and Firefox session, you may need a different IP or VPS provider.

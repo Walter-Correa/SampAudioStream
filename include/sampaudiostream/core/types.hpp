@@ -138,6 +138,7 @@ struct TrackMetadata {
     SourceType source_type{SourceType::DirectAudio};
     std::chrono::steady_clock::time_point resolved_at{};
     std::int64_t available_at_epoch_ms{0};
+    std::uint64_t http_chunk_size{0}; // Largest byte range the site serves at full speed (from yt-dlp); 0 = no limit
     std::string js_runtime_used;
     std::unordered_map<std::string, std::string> http_headers;
 };

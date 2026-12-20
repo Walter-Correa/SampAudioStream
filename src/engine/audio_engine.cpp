@@ -362,8 +362,34 @@ constexpr std::int32_t kChannelReconnectDelaysSeconds[] = {5, 15, 30, 60};
 // A finished track with another entry to play waits at most this long before the channel moves on.
 constexpr std::int32_t kChannelReconnectWindowWithNextSeconds = 60;
 
+void ClearAuthResumeLocked(SyncChannel& ch) {
+    ch.auth_resume.reset();
+    ch.auth_resume_requested = false;
+}
+
+// Where a channel stopped for lack of a login picks up again. The playlist may have changed since it stopped, so the
+// saved track is looked up again; if it was removed, the one now in its place is used.
+std::optional<SyncChannel::AuthResumePoint> ResolveAuthResumeLocked(const SyncChannel& ch) {
+    if (!ch.auth_resume || ch.active_run) return std::nullopt;
+    if (!ch.auth_resume->from_queue) return ch.auth_resume;
+    if (ch.queue.empty()) return std::nullopt;
+    SyncChannel::AuthResumePoint point = *ch.auth_resume;
+    std::size_t pos = std::min<std::size_t>(
+        static_cast<std::size_t>(std::max<std::int32_t>(0, point.playlist_pos)), ch.queue.size() - 1);
+    if (ch.queue[pos].utf8_url != point.entry.utf8_url) {
+        const auto it = std::find_if(ch.queue.begin(), ch.queue.end(), [&](const ChannelQueueEntry& e) {
+            return e.utf8_url == point.entry.utf8_url;
+        });
+        if (it != ch.queue.end()) pos = static_cast<std::size_t>(it - ch.queue.begin());
+    }
+    point.entry = ch.queue[pos];
+    point.playlist_pos = static_cast<std::int32_t>(pos);
+    return point;
+}
+
 void ClearChannelSuspensionLocked(SyncChannel& ch, bool drop_track) {
     ResetChannelReconnectLocked(ch);
+    ClearAuthResumeLocked(ch);
     ch.idle_suspended = false;
     ch.restore_wanted = false;
     ch.resume_offset_seconds = 0;
@@ -962,6 +988,7 @@ void AudioEngine::Shutdown() {
 
     // 7. Clear pending main-thread callbacks
     MainThreadDispatcher::Instance().Clear();
+    resolver_.TakeLoginChanges();
 }
 
 void AudioEngine::Reset() {
@@ -1179,6 +1206,21 @@ void AudioEngine::DispatchPendingRestoredCallbacks() {
     }
 }
 
+void AudioEngine::DispatchLoginChanges() {
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (!gamemode_loaded_) {
+            return; // They wait in the resolver until a script can receive them
+        }
+    }
+    for (const auto& change : resolver_.TakeLoginChanges()) {
+        host_.DispatchPawnCallback("OnAudioStreamLoginChange", {
+            static_cast<std::int32_t>(change.working ? 1 : 0),
+            ConvertTextForPawn(change.source, config_.pawn_text_encoding)
+        });
+    }
+}
+
 void AudioEngine::Tick() {
     Logger::Instance().Flush();
     if (!host_.TracksGameModeLifecycle()) {
@@ -1195,6 +1237,7 @@ void AudioEngine::Tick() {
     MainThreadDispatcher::Instance().ProcessPending();
     resolver_.PollCancellations();
     HttpClient::PollCancellations();
+    DispatchLoginChanges();
 
     SuspendIdleChannelsInTick();
     ResumeRestoredChannelsInTick();
@@ -5498,6 +5541,7 @@ bool AudioEngine::PlayChannelLocked(
     ch->resume_offset_seconds = 0;
     ch->idle_since = std::chrono::steady_clock::time_point{};
     ResetChannelReconnectLocked(*ch);
+    ClearAuthResumeLocked(*ch);
     ch->track_started_at = std::chrono::steady_clock::time_point{};
     ch->paused_since = std::chrono::steady_clock::time_point{};
     ch->paused_accumulated = std::chrono::steady_clock::duration::zero();
@@ -5657,11 +5701,23 @@ void AudioEngine::AdvanceChannelOrEndLocked(
     }
 }
 
+bool AudioEngine::SaveAuthResumePointLocked(SyncChannel& ch) {
+    // Most of the failures in a row must come from the missing login; broken links stop the channel for good.
+    if (!ch.playlist_mode || ch.auth_errors * 2 <= ch.consecutive_errors) return false;
+    ch.auth_resume = ch.first_auth_error;
+    ch.auth_resume_requested = false;
+    ch.auth_resume_due =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(auth_resume_interval_ms_.load());
+    MarkChannelDirtyLocked(ch);
+    return true;
+}
+
 void AudioEngine::HandleChannelTrackError(
     const std::shared_ptr<SyncChannel>& channel,
     const std::shared_ptr<ChannelRunState>& run,
     ErrorCode err_code,
-    const std::string& err_msg) {
+    const std::string& err_msg,
+    bool age_restricted) {
     if (!channel || !run || shutting_down_.load() || run->cancel_flag.load()) return;
 
     std::string next_track;
@@ -5669,6 +5725,7 @@ void AudioEngine::HandleChannelTrackError(
     std::vector<PlayerAudioCommand> cmds;
     bool active_match = false;
     bool hit_error_cap = false;
+    bool waiting_login = false;
     bool reconnecting = false;
     std::int32_t reconnect_attempt = 0;
     std::int32_t reconnect_wait_ms = 0;
@@ -5681,7 +5738,12 @@ void AudioEngine::HandleChannelTrackError(
                 channel, err_code, err_msg, cmds, reconnect_attempt, reconnect_wait_ms, gave_up_after_seconds);
         }
         if (active_match && !reconnecting) {
+            if (channel->consecutive_errors == 0) channel->auth_errors = 0;
             ++channel->consecutive_errors;
+            if (err_code == ErrorCode::AuthRequired && !age_restricted && ++channel->auth_errors == 1) {
+                channel->first_auth_error = {channel->current_input, channel->playlist_pos,
+                                             channel->current_from_queue, channel->playlist_resume_pos};
+            }
             if (channel->consecutive_errors >= 5) {
                 hit_error_cap = true;
                 channel->state.store(StreamState::Stopped);
@@ -5705,6 +5767,7 @@ void AudioEngine::HandleChannelTrackError(
                 bool dummy_ended = false;
                 AdvanceChannelOrEndLocked(channel, StreamState::Error, next_track, next_run, cmds, dummy_ended);
             }
+            if (!next_run) waiting_login = SaveAuthResumePointLocked(*channel);
         }
     }
     if (!active_match) return;
@@ -5733,6 +5796,12 @@ void AudioEngine::HandleChannelTrackError(
         Logger::Instance().Warn(
             "Channel " + std::to_string(channel->id) + " could not reconnect within " +
             std::to_string(gave_up_after_seconds) + " s; giving up on the track");
+    }
+
+    if (waiting_login) {
+        Logger::Instance().Warn(
+            "Channel " + std::to_string(channel->id) + " stopped because YouTube asks for a login. Its track and "
+            "position were kept: it tries again when a player joins it or after a server restart.");
     }
 
     host_.DispatchPawnCallback("OnAudioStreamChannelError", {
@@ -5999,9 +6068,10 @@ void AudioEngine::StartChannelWorker(
                 "Channel " + std::to_string(channel->id) + " resolve failed: " + resolved.error_message);
             ErrorCode err_code = resolved.error;
             std::string err_msg = resolved.error_message;
-            MainThreadDispatcher::Instance().Post([this, channel, run, err_code, err_msg, alive]() {
+            const bool age_restricted = resolved.age_restricted;
+            MainThreadDispatcher::Instance().Post([this, channel, run, err_code, err_msg, age_restricted, alive]() {
                 if (!alive->load() || shutting_down_.load() || run->cancel_flag.load()) return;
-                HandleChannelTrackError(channel, run, err_code, err_msg);
+                HandleChannelTrackError(channel, run, err_code, err_msg, age_restricted);
             });
             return;
         }
@@ -6539,6 +6609,7 @@ bool AudioEngine::StopChannel(ChannelId channel_id) {
         ch->paused_accumulated = std::chrono::steady_clock::duration::zero();
         ch->seek_base_offset = std::chrono::seconds::zero();
         ch->consecutive_errors = 0;
+        ClearAuthResumeLocked(*ch);
         ch->restore_wanted = false;
         ch->restore_retry_blocked = false;
         ch->idle_suspended = false;
@@ -6676,6 +6747,7 @@ bool AudioEngine::JoinChannel(PlayerId player_id, ChannelId channel_id, const st
             g.erase(std::remove(g.begin(), g.end(), ref), g.end());
         }
         it->second->listeners.insert(player_id);
+        if (it->second->auth_resume) it->second->auth_resume_requested = true;
         player_channels_[player_id] = channel_id;
         player_arbitration_[player_id].channel_id = channel_id;
         ReconcilePlayerLocked(player_id, nullptr, cmds);
@@ -6859,6 +6931,7 @@ bool AudioEngine::ClearChannelQueue(ChannelId channel_id) {
         if (it == channels_.end() || !it->second) return false;
         auto& ch = *it->second;
         ch.queue.clear();
+        ClearAuthResumeLocked(ch);
         if (ch.playlist_mode && ch.current_from_queue && ch.active_run != nullptr) {
             CancelPendingChannelCompletionLocked(channel_id);
             stopped_run = ch.active_run;
@@ -7597,6 +7670,7 @@ bool AudioEngine::SetChannelPlaylistMode(ChannelId channel_id, bool enable) {
         }
         const std::string prev_next = GetNextChannelTrackUrlLocked(ch);
         ch.playlist_resume_pos = -1;
+        ClearAuthResumeLocked(ch);
         if (enable) {
             ch.playlist_mode = true;
             if (ch.active_run && ch.current_from_queue && !ch.current_input.utf8_url.empty()) {
@@ -8705,6 +8779,13 @@ AudioEngine::ChannelPersistSnapshot AudioEngine::CaptureChannelPersistSnapshotLo
     snap.idle_suspend_seconds = ch.idle_suspend_seconds;
     snap.resume_offset_seconds = (ch.idle_suspended || ch.restore_wanted) ? ch.resume_offset_seconds : 0;
     snap.persistent = ch.persistent;
+    if (const auto point = ResolveAuthResumeLocked(ch)) {
+        snap.was_playing = true;
+        snap.current_input = point->entry;
+        snap.playlist_pos = point->playlist_pos;
+        snap.current_from_queue = point->from_queue;
+        snap.resume_offset_seconds = 0;
+    }
     snap.revision = ch.persist_revision;
     snap.cancelled = ch.persist_cancelled;
     return snap;
@@ -9400,10 +9481,28 @@ void AudioEngine::ResumeRestoredChannelsInTick() {
     std::vector<ChannelId> error_channels;
     const bool extractor_ready = binary_manager_.IsReady();
     const bool extractor_settled = binary_manager_.IsSettled();
+    const auto now = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         for (ChannelId cid : sorted_channel_ids_) {
             auto it = channels_.find(cid);
+            if (it != channels_.end() && it->second && it->second->auth_resume_requested) {
+                auto& waiting = *it->second;
+                if (waiting.listeners.empty()) {
+                    waiting.auth_resume_requested = false;
+                } else if (now >= waiting.auth_resume_due) {
+                    const auto point = ResolveAuthResumeLocked(waiting);
+                    ClearAuthResumeLocked(waiting);
+                    if (point) {
+                        waiting.current_input = point->entry;
+                        waiting.playlist_pos = point->playlist_pos;
+                        waiting.current_from_queue = point->from_queue;
+                        waiting.playlist_resume_pos = point->playlist_resume_pos;
+                        waiting.restore_wanted = true;
+                        waiting.restore_retry_blocked = false;
+                    }
+                }
+            }
             if (it == channels_.end() || !it->second ||
                 !it->second->restore_wanted || it->second->restore_retry_blocked) {
                 continue;

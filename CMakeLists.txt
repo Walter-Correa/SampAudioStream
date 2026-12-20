@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(SampAudioStream VERSION 2.5.1 LANGUAGES C CXX)
+project(SampAudioStream VERSION 2.6.0 LANGUAGES C CXX)
 
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
@@ -40,6 +40,7 @@ set(PLUGIN_SOURCES
     src/network/http_server.cpp
     src/extractor/binary_manager.cpp
     src/extractor/browser_cookies.cpp
+    src/extractor/firefox_cookies.cpp
     src/extractor/metadata_cache.cpp
     src/extractor/resolver.cpp
     src/audio/ring_buffer.cpp
@@ -123,6 +124,7 @@ target_link_libraries(sampaudiostream PRIVATE
     opus
     fdk-aac
     mp3lame_static
+    sqlite3_static
 )
 
 option(SAMPAUDIO_BUILD_TESTS "Build core unit tests" ON)
@@ -137,6 +139,7 @@ if(SAMPAUDIO_BUILD_TESTS)
         src/network/http_server.cpp
         src/extractor/binary_manager.cpp
         src/extractor/browser_cookies.cpp
+        src/extractor/firefox_cookies.cpp
         src/extractor/metadata_cache.cpp
         src/extractor/resolver.cpp
         src/audio/ring_buffer.cpp
@@ -164,6 +167,7 @@ if(SAMPAUDIO_BUILD_TESTS)
         opus
         fdk-aac
         mp3lame_static
+        sqlite3_static
     )
     if(WIN32)
         target_compile_definitions(sampaudiostream_tests PRIVATE WIN32 _WIN32 _WIN32_WINNT=0x0601)
@@ -176,5 +180,5 @@ if(SAMPAUDIO_BUILD_TESTS)
         target_link_libraries(sampaudiostream_tests PRIVATE pthread dl)
     endif()
     add_test(NAME core_tests COMMAND sampaudiostream_tests)
-    set_tests_properties(core_tests PROPERTIES TIMEOUT 300)
+    set_tests_properties(core_tests PROPERTIES TIMEOUT 600)
 endif()

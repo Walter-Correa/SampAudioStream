@@ -84,18 +84,27 @@ bool IsChromiumProfileDirName(const std::string& name) {
     return name == "Default" || name.rfind("Profile ", 0) == 0;
 }
 
-bool FindNewestCookieMtime(
+bool ReadCookieSignature(
     const std::filesystem::path& profile_dir,
     bool is_firefox,
-    std::filesystem::file_time_type& out_mtime) {
+    BrowserCookieSignature& out,
+    std::filesystem::file_time_type& out_newest) {
+    out = BrowserCookieSignature{};
     std::error_code ec;
     if (is_firefox) {
         const auto db = profile_dir / "cookies.sqlite";
         if (!std::filesystem::is_regular_file(db, ec) || ec) {
             return false;
         }
-        out_mtime = std::filesystem::last_write_time(db, ec);
-        return !ec;
+        out.db_mtime = std::filesystem::last_write_time(db, ec);
+        if (ec) {
+            return false;
+        }
+        const auto size = std::filesystem::file_size(db, ec);
+        out.db_size = ec ? 0 : size;
+        ReadFirefoxWalSignature(profile_dir, out);
+        out_newest = out.wal_size > 0 ? std::max(out.db_mtime, out.wal_mtime) : out.db_mtime;
+        return true;
     }
 
     bool found = false;
@@ -114,10 +123,13 @@ bool FindNewestCookieMtime(
         if (!found || mtime > newest) {
             newest = mtime;
             found = true;
+            const auto size = std::filesystem::file_size(candidate, f_ec);
+            out.db_size = f_ec ? 0 : size;
         }
     }
     if (found) {
-        out_mtime = newest;
+        out.db_mtime = newest;
+        out_newest = newest;
     }
     return found;
 }
@@ -148,7 +160,8 @@ void ScanProfileSubdirs(
             continue;
         }
         std::filesystem::file_time_type mtime{};
-        if (!FindNewestCookieMtime(prof_dir, is_firefox, mtime)) {
+        BrowserCookieSignature signature;
+        if (!ReadCookieSignature(prof_dir, is_firefox, signature, mtime)) {
             continue;
         }
         std::filesystem::path preferred_dir = prof_dir;
@@ -158,7 +171,8 @@ void ScanProfileSubdirs(
             display_name,
             prof_name,
             PathToUtf8(preferred_dir),
-            mtime
+            mtime,
+            signature
         });
     }
 }
@@ -173,7 +187,8 @@ void ScanSingleProfileDir(
         return;
     }
     std::filesystem::file_time_type mtime{};
-    if (!FindNewestCookieMtime(prof_dir, false, mtime)) {
+    BrowserCookieSignature signature;
+    if (!ReadCookieSignature(prof_dir, false, signature, mtime)) {
         return;
     }
     std::filesystem::path preferred_dir = prof_dir;
@@ -183,7 +198,8 @@ void ScanSingleProfileDir(
         display_name,
         PathToUtf8(prof_dir.filename()),
         PathToUtf8(preferred_dir),
-        mtime
+        mtime,
+        signature
     });
 }
 

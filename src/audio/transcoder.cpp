@@ -87,6 +87,17 @@ std::string SanitizePrintablePreview(const std::string& raw, std::size_t max_byt
     return out;
 }
 
+// Returns the full size from a "Content-Range: bytes 0-1023/4096" header, or -1 when it is missing or unknown.
+std::int64_t ParseContentRangeTotal(const std::string& value) {
+    const auto slash = value.rfind('/');
+    if (slash == std::string::npos || slash + 1 >= value.size() ||
+        value[slash + 1] < '0' || value[slash + 1] > '9') {
+        return -1;
+    }
+    const long long total = std::strtoll(value.c_str() + slash + 1, nullptr, 10);
+    return total > 0 ? static_cast<std::int64_t>(total) : -1;
+}
+
 // Bounded contiguous circular pull stream fed by HttpClient::StreamGet
 class PullByteStream {
 public:
@@ -225,6 +236,16 @@ public:
     std::size_t Capacity() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return max_capacity_;
+    }
+
+    // Waits until the buffer can take more data: target_bytes, or half of a buffer too small for that.
+    bool WaitForSpace(std::size_t target_bytes, const std::atomic<bool>& cancel_flag) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const std::size_t needed = std::min(target_bytes, max_capacity_ / 2);
+        while (max_capacity_ - size_ < needed && !closed_ && !IsCancelled(&cancel_flag)) {
+            cv_space_.wait_for(lock, std::chrono::milliseconds(50));
+        }
+        return !closed_ && !IsCancelled(&cancel_flag);
     }
 
     bool IsClosed() const {
@@ -3141,6 +3162,10 @@ bool AudioTranscoder::Run(
             } else {
                 constexpr int kMaxRangeRetries = 2;
                 constexpr int kMaxTransientRetries = 2;
+                // YouTube slows a request for the whole file down to about twice the playback speed, so any dip
+                // empties the listeners' buffers. Like yt-dlp, its files are requested in pieces. A small piece
+                // is asked for only when it fits the buffer, so no connection is left waiting on a long track.
+                constexpr std::uint64_t kMaxHttpChunkBytes = 2ULL * 1024ULL * 1024ULL;
                 TrackMetadata active_meta = current_meta;
                 bool already_re_resolved = re_resolved_across_passes;
                 bool early_403_same_url_retried = false;
@@ -3151,6 +3176,7 @@ bool AudioTranscoder::Run(
                 bool logged_first_http = false;
                 bool attempt_is_range = false;
                 bool check_reresolved_length = false;
+                bool chunks_unsupported = false;
                 int attempt = 0;
                 int transient_retries = 0;
 
@@ -3176,7 +3202,15 @@ bool AudioTranscoder::Run(
                     HttpClient::HeaderMap hdrs = icy_titles.Enabled()
                         ? WithIcyMetadataRequest(active_meta.http_headers)
                         : active_meta.http_headers;
-                    if (attempt_is_range) {
+                    const std::uint64_t chunk_size = (active_meta.is_live || chunks_unsupported)
+                        ? 0
+                        : std::min(active_meta.http_chunk_size, kMaxHttpChunkBytes);
+                    const std::uint64_t request_start = total_rx;
+                    std::int64_t request_len = -1;
+                    bool unknown_total = false;
+                    if (chunk_size > 0) {
+                        hdrs["Range"] = "bytes=" + std::to_string(total_rx) + "-" + std::to_string(total_rx + chunk_size - 1);
+                    } else if (attempt_is_range) {
                         hdrs["Range"] = "bytes=" + std::to_string(total_rx) + "-";
                     }
                     icy.Reset(0);
@@ -3189,7 +3223,7 @@ bool AudioTranscoder::Run(
                         active_meta.direct_media_url,
                         hdrs,
                         [&](const std::uint8_t* data, std::size_t size) {
-                            if (unsupported_resume || reresolved_len_mismatch) {
+                            if (unsupported_resume || reresolved_len_mismatch || unknown_total) {
                                 return false;
                             }
                             if (attempt_is_range && resp_status != 206) {
@@ -3212,6 +3246,13 @@ bool AudioTranscoder::Run(
                         attempt_err,
                         [&](int st, const std::string&, std::int64_t cl, const HttpClient::HeaderMap& resp_headers) {
                             resp_status = st;
+                            request_len = cl;
+                            // The size of the whole file, also when only a piece of it was requested.
+                            std::int64_t file_len = attempt_is_range && cl > 0 ? static_cast<std::int64_t>(total_rx) + cl : cl;
+                            if (chunk_size > 0 && st == 206) {
+                                file_len = ParseContentRangeTotal(HttpClient::FindHeaderIgnoreCase(resp_headers, "content-range"));
+                                unknown_total = file_len <= 0 && expected_len <= 0;
+                            }
                             if ((active_meta.is_live || icy_titles.Enabled()) && !attempt_is_range && st >= 200 && st < 300) {
                                 icy.Reset(IcyMetadataStripper::ParseMetaInt(
                                     HttpClient::FindHeaderIgnoreCase(resp_headers, "icy-metaint")));
@@ -3232,18 +3273,18 @@ bool AudioTranscoder::Run(
                             if (attempt_is_range && st >= 200 && st < 300) {
                                 if (st != 206) {
                                     unsupported_resume = true;
-                                } else if (check_reresolved_length && prev_expected_len > 0 && cl > 0 &&
-                                           total_rx + static_cast<std::uint64_t>(cl) != static_cast<std::uint64_t>(prev_expected_len)) {
+                                } else if (check_reresolved_length && prev_expected_len > 0 && file_len > 0 &&
+                                           file_len != prev_expected_len) {
                                     reresolved_len_mismatch = true;
                                 }
-                            } else if (!attempt_is_range && st >= 200 && st < 300 && cl > 0) {
-                                expected_len = cl;
+                            } else if (!attempt_is_range && st >= 200 && st < 300 && file_len > 0) {
+                                expected_len = file_len;
                                 finite_source.store(true, std::memory_order_release);
                                 if (!active_meta.is_live) {
                                     std::uint64_t max_pf = static_cast<std::uint64_t>(
                                         std::clamp<std::uint32_t>(cfg.max_prefetch_mb, 1, 64)) * 1024ULL * 1024ULL;
                                     std::size_t desired_cap = static_cast<std::size_t>(
-                                        std::min<std::uint64_t>(static_cast<std::uint64_t>(cl), max_pf));
+                                        std::min<std::uint64_t>(static_cast<std::uint64_t>(file_len), max_pf));
                                     pull_stream.EnsureCapacity(desired_cap);
                                 }
                             }
@@ -3356,6 +3397,11 @@ bool AudioTranscoder::Run(
                         break;
                     }
 
+                    if (unknown_total) {
+                        chunks_unsupported = true;
+                        continue;
+                    }
+
                     if (reresolved_len_mismatch || unsupported_resume) {
                         if (reresolved_len_mismatch && decoded_pcm_frames.load(std::memory_order_acquire) == 0) {
                             restart_meta = active_meta;
@@ -3373,6 +3419,22 @@ bool AudioTranscoder::Run(
                     if (dl_ok && !incomplete) {
                         dl_error.clear();
                         break;
+                    }
+
+                    const std::uint64_t request_rx = total_rx - request_start;
+                    if (dl_ok && chunk_size > 0 && resp_status == 206 && request_rx > 0 &&
+                        (request_len <= 0 || request_rx == static_cast<std::uint64_t>(request_len))) {
+                        // A piece arrived whole: the next one starts with a full set of retries.
+                        attempt = 0;
+                        transient_retries = 0;
+                        already_re_resolved = false;
+                        check_reresolved_length = false;
+                        attempt_is_range = true;
+                        if (!pull_stream.WaitForSpace(static_cast<std::size_t>(chunk_size), effective_cancel)) {
+                            dl_error.clear();
+                            break;
+                        }
+                        continue;
                     }
 
                     const auto ref_tp = (active_meta.resolved_at != std::chrono::steady_clock::time_point{})
@@ -3492,7 +3554,8 @@ bool AudioTranscoder::Run(
                     if (attempt_err.empty() && incomplete) {
                         attempt_err = "Network stream ended prematurely";
                     }
-                    if (total_rx == 0 &&
+                    // A new piece that fails before its first byte is a new connection that failed, like the first one.
+                    if ((total_rx == 0 || (chunk_size > 0 && request_rx == 0)) &&
                         http_diag.transient_transport_error &&
                         resp_status < 400 &&
                         transient_retries < kMaxTransientRetries) {

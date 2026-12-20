@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sampaudiostream/extractor/firefox_cookies.hpp"
+
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -11,7 +13,8 @@ struct BrowserCookieCandidate {
     std::string display_name; // Human-readable browser name ("Firefox", "Chrome", ...)
     std::string profile_name; // Profile directory basename
     std::string profile_path; // Explicit profile path passed after "<browser_name>:"
-    std::filesystem::file_time_type modified_at{};
+    std::filesystem::file_time_type modified_at{}; // Newest of the cookie files; orders the profiles
+    BrowserCookieSignature signature; // Differs whenever the cookie files change
 };
 
 struct BrowserCookieSearchBaseDirs {

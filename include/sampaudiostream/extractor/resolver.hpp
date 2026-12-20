@@ -3,6 +3,7 @@
 #include "sampaudiostream/core/config.hpp"
 #include "sampaudiostream/core/types.hpp"
 #include "sampaudiostream/extractor/binary_manager.hpp"
+#include "sampaudiostream/extractor/firefox_cookies.hpp"
 #include "sampaudiostream/extractor/metadata_cache.hpp"
 
 #include <algorithm>
@@ -28,6 +29,7 @@ struct ResolveResult {
     SourceType source_type{SourceType::DirectAudio};
     ErrorCode error{ErrorCode::None};
     std::string error_message;
+    bool age_restricted{false}; // AuthRequired only because the video needs an age-verified account
     TrackMetadata metadata;
 };
 
@@ -93,6 +95,15 @@ public:
     static bool IsHlsPlaylistUrl(const std::string& url);
     static bool IsKnownPlatformUrl(const std::string& url);
     static bool IsYouTubeAuthChallenge(const std::string& stderr_text, bool* out_is_age_restricted = nullptr);
+    // What a failed yt-dlp call made with a login says about that login.
+    enum class LoginCheck {
+        Refused,       // YouTube does not take it
+        AgeRefused,    // It passed the block, but the account is not age-verified
+        Inconclusive,  // Timeout or network error
+        VideoError,    // It passed the block; the problem is the video
+        Unreadable     // The cookies could not be read
+    };
+    static LoginCheck ClassifyLoginFailure(const std::string& stderr_text, bool timed_out);
     static std::string ScrubCookieValues(const std::string& text);
     static std::string SummarizeExtractorError(const std::string& stderr_text);
     static std::string ParsePlaylistFirstStreamUrl(const std::string& body, const std::string& base_url = "");
@@ -127,12 +138,21 @@ public:
     void InvalidateCachedLibraryTracks();
     SearchExecutionResult Search(const std::string& query, std::uint32_t max_results, const std::atomic<bool>* cancel_flag = nullptr);
     PlaylistExtractionResult ExtractPlaylist(const std::string& url, std::uint32_t max_items, const std::atomic<bool>* cancel_flag = nullptr);
+    // The YouTube login stopped working (source empty) or works again (source names it, without its path).
+    struct LoginChange {
+        bool working{false};
+        std::string source;
+    };
+    // Returns the login changes detected since the last call, oldest first.
+    std::vector<LoginChange> TakeLoginChanges();
     void SetYtDlpTestHook(YtDlpTestHook hook);
     using EnvObserver = std::function<void(const std::vector<std::pair<std::string, std::string>>& env)>;
     void SetYtDlpEnvObserverForTesting(EnvObserver observer);
     int GetCookieDiscoveryCountForTesting() const { return cookie_discovery_count_.load(); }
     static void SetSimulateRootUidForTesting(bool simulate_root);
     void SetCookieDiscoveryBudgetMsForTesting(int budget_ms) { cookie_discovery_budget_ms_.store(budget_ms); }
+    void SetCookieDiscoveryCooldownMsForTesting(int cooldown_ms) { cookie_discovery_cooldown_ms_.store(cooldown_ms); }
+    void SetCookieEarlyRetryIntervalMsForTesting(int interval_ms) { cookie_early_retry_interval_ms_.store(interval_ms); }
 
 private:
     enum class CookieSourceKind {
@@ -152,6 +172,7 @@ private:
         std::uint64_t generation{0};
     };
 
+    // Deletes the private cookies file or directory created for one yt-dlp call.
     struct TempCookiesFileGuard {
         std::filesystem::path path;
         TempCookiesFileGuard() = default;
@@ -225,6 +246,9 @@ private:
     CookieSourceSnapshot PrepareExecutionCookieSnapshot(
         const CookieSourceSnapshot* src,
         TempCookiesFileGuard& guard) const;
+    CookieSourceSnapshot PrepareFirefoxCookieSnapshot(
+        const CookieSourceSnapshot& src,
+        TempCookiesFileGuard& guard) const;
     CookieSourceSnapshot GetActiveCookieSnapshot() const;
     bool AppendYtDlpCommonArgs(
         std::vector<std::string>& args,
@@ -264,6 +288,9 @@ private:
         bool& out_auth_required,
         bool& out_age_restricted);
     void MaybeWarnAuthRequiredLocked(bool is_age_restricted) const;
+    enum class LoginState { Unknown, Working, Missing };
+    void SetLoginStateLocked(LoginState state);
+    void ConfirmLoginWorks(const CookieSourceSnapshot& source);
     bool ProbeDirectHttpAudio(
         const std::string& url,
         std::string& out_content_type,
@@ -309,13 +336,26 @@ private:
     bool cookies_file_expired_{false};
     bool have_default_cookies_mtime_{false};
     std::filesystem::file_time_type default_cookies_mtime_{};
-    bool failed_discovery_cooldown_active_{false};
-    std::chrono::steady_clock::time_point last_failed_discovery_{};
+    // The wait after a browser search that found nothing.
+    struct DiscoveryCooldown {
+        bool active{false};
+        bool inconclusive{false};  // A Firefox profile could not be checked, so the login may still be good
+        std::chrono::steady_clock::time_point last_full{};  // Last failed full discovery (starts the wait)
+        std::chrono::steady_clock::time_point last_attempt_end{};  // Last failed discovery, full or early
+        // Cookie file signatures seen by the failed discoveries, keyed by "<browser>:<profile path>".
+        std::unordered_map<std::string, BrowserCookieSignature> checked;
+    };
+    DiscoveryCooldown login_cooldown_;
+    DiscoveryCooldown age_cooldown_;  // Searches for an age-verified account, which never touch the login in use
     std::string last_checked_browsers_summary_{"none"};
+    LoginState login_state_{LoginState::Unknown};
+    std::vector<LoginChange> pending_login_changes_;
     mutable bool auth_warned_once_{false};
     mutable std::chrono::steady_clock::time_point last_auth_warn_{};
     std::atomic<int> cookie_discovery_count_{0};
     std::atomic<int> cookie_discovery_budget_ms_{60000};
+    std::atomic<int> cookie_discovery_cooldown_ms_{30 * 60 * 1000};
+    std::atomic<int> cookie_early_retry_interval_ms_{60000};
 };
 
 } // namespace sampaudiostream

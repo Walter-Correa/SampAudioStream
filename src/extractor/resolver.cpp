@@ -24,6 +24,7 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <thread>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -283,6 +284,8 @@ bool IsJsChallengeWarningLine(const std::string& warning_line) {
            lower.find("some formats may be missing") != std::string::npos ||
            lower.find("js runtime") != std::string::npos;
 }
+
+constexpr const char* kExtractorTimedOut = "Extractor timed out";
 
 std::string SummarizeBrowserCookieFailure(const std::string& stderr_text) {
     if (StreamResolver::IsYouTubeAuthChallenge(stderr_text)) {
@@ -829,6 +832,16 @@ std::int64_t JsonEpochMs(const nlohmann::json& obj, const char* key) {
     return static_cast<std::int64_t>(std::llround(sec * 1000.0));
 }
 
+// The byte range size yt-dlp downloads a format with, or 0 when the format has none.
+std::uint64_t JsonHttpChunkSize(const nlohmann::json& fmt) {
+    const auto options = fmt.find("downloader_options");
+    if (options == fmt.end() || !options->is_object()) return 0;
+    const auto size = options->find("http_chunk_size");
+    if (size == options->end() || !size->is_number_integer()) return 0;
+    const auto value = size->get<std::int64_t>();
+    return value > 0 ? static_cast<std::uint64_t>(value) : 0;
+}
+
 TrackMetadata ParseTrackJson(const nlohmann::json& root, const std::string& original_url) {
     TrackMetadata meta;
     meta.original_url = original_url;
@@ -907,6 +920,8 @@ TrackMetadata ParseTrackJson(const nlohmann::json& root, const std::string& orig
         meta.available_at_epoch_ms = JsonEpochMs(root, "available_at");
     }
 
+    meta.http_chunk_size = JsonHttpChunkSize(chosen_fmt ? *chosen_fmt : *item);
+
     if (meta.http_headers.empty() && item->contains("http_headers") && (*item)["http_headers"].is_object()) {
         for (auto& [k, v] : (*item)["http_headers"].items()) {
             if (v.is_string()) meta.http_headers[k] = v.get<std::string>();
@@ -980,8 +995,50 @@ bool StreamResolver::IsYouTubeAuthChallenge(const std::string& stderr_text, bool
     return false;
 }
 
+StreamResolver::LoginCheck StreamResolver::ClassifyLoginFailure(const std::string& stderr_text, bool timed_out) {
+    bool age_restricted = false;
+    if (IsYouTubeAuthChallenge(stderr_text, &age_restricted)) {
+        return age_restricted ? LoginCheck::AgeRefused : LoginCheck::Refused;
+    }
+    if (timed_out) {
+        return LoginCheck::Inconclusive;
+    }
+    // Messages of yt-dlp 2026.12.12 and of the Python libraries it uses. The last three are YouTube errors that yt-dlp
+    // raises when no client got a usable answer, so they say nothing about the video or the login.
+    static constexpr const char* kInconclusive[] = {
+        "unable to download", "timed out", "http error 429", "http error 5", "connection refused", "connection reset",
+        "connection aborted", "remote end closed connection", "failed to establish a new connection",
+        "failed to resolve", "getaddrinfo failed", "name or service not known", "temporary failure in name resolution",
+        "unable to connect to proxy", "more expected", "[ssl", "certificate_verify_failed",
+        "failed to extract any player response", "all player responses are invalid", "captcha challenge"};
+    // Only error lines count: yt-dlp also warns about failed requests that it repeats with success.
+    bool youtube_error = false;
+    std::istringstream iss(NormalizeForAuthCheck(stderr_text));
+    for (std::string line; std::getline(iss, line);) {
+        if (line.rfind("error:", 0) != 0) {
+            continue;
+        }
+        for (const char* phrase : kInconclusive) {
+            if (line.find(phrase) != std::string::npos) {
+                return LoginCheck::Inconclusive;
+            }
+        }
+        youtube_error = youtube_error || line.rfind("error: [youtube", 0) == 0;
+    }
+    return youtube_error ? LoginCheck::VideoError : LoginCheck::Unreadable;
+}
+
 static std::atomic<bool> g_simulate_root_uid_for_testing{false};
 static std::atomic<std::uint64_t> g_temp_cookies_seq{0};
+
+static std::string NextTempCookiesSuffix() {
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+    return std::to_string(pid) + "-" + std::to_string(g_temp_cookies_seq.fetch_add(1, std::memory_order_relaxed) + 1);
+}
 
 void StreamResolver::SetSimulateRootUidForTesting(bool simulate_root) {
     g_simulate_root_uid_for_testing.store(simulate_root, std::memory_order_release);
@@ -994,7 +1051,7 @@ StreamResolver::TempCookiesFileGuard::~TempCookiesFileGuard() {
 void StreamResolver::TempCookiesFileGuard::Reset() {
     if (!path.empty()) {
         std::error_code ec;
-        std::filesystem::remove(path, ec);
+        std::filesystem::remove_all(path, ec);
         path.clear();
     }
 }
@@ -1020,16 +1077,56 @@ void StreamResolver::CleanupStaleTempCookieFiles() const {
         std::filesystem::directory_options::skip_permission_denied,
         ec);
     const std::filesystem::directory_iterator end;
+    const auto is_browser_copy_name = [](const std::string& name) {
+        static constexpr char kPrefix[] = "browser-";
+        return name.rfind(kPrefix, 0) == 0 && name.size() > sizeof(kPrefix) - 1 &&
+               name.find_first_not_of("0123456789-", sizeof(kPrefix) - 1) == std::string::npos;
+    };
     for (; it != end && !ec; it.increment(ec)) {
         std::error_code item_ec;
-        if (!it->is_regular_file(item_ec) || item_ec) {
+        const auto type = it->symlink_status(item_ec).type();
+        if (item_ec) {
             continue;
         }
-        const std::string name = it->path().filename().string();
-        if (name.rfind("cookies-", 0) == 0 && EndsWith(name, ".txt")) {
+        const std::string name = PathToUtf8(it->path().filename());
+        if (type == std::filesystem::file_type::directory && is_browser_copy_name(name)) {
+            std::filesystem::remove_all(it->path(), item_ec);
+        } else if (it->is_regular_file(item_ec) && !item_ec && name.rfind("cookies-", 0) == 0 && EndsWith(name, ".txt")) {
             std::filesystem::remove(it->path(), item_ec);
         }
     }
+}
+
+StreamResolver::CookieSourceSnapshot StreamResolver::PrepareFirefoxCookieSnapshot(
+    const CookieSourceSnapshot& src,
+    TempCookiesFileGuard& guard) const {
+    const std::filesystem::path profile_dir = Utf8ToPath(src.profile_path);
+    BrowserCookieSignature signature;
+    ReadFirefoxWalSignature(profile_dir, signature);
+    if (signature.wal_size == 0) {
+        return src;
+    }
+    std::error_code ec;
+    const std::filesystem::path tmp_dir = std::filesystem::absolute(GetTempCookiesDir(), ec);
+    if (!ec) {
+        std::filesystem::create_directories(tmp_dir, ec);
+    }
+    if (!ec) {
+        const std::filesystem::path copy_dir = tmp_dir / ("browser-" + NextTempCookiesSuffix());
+        if (!std::filesystem::exists(std::filesystem::symlink_status(copy_dir, ec))) {
+            guard.path = copy_dir;
+            if (CopyCompleteFirefoxCookies(profile_dir, copy_dir)) {
+                CookieSourceSnapshot copy = src;
+                copy.profile_path = PathToUtf8(copy_dir);
+                return copy;
+            }
+            guard.Reset();
+        }
+    }
+    Logger::Instance().Debug(
+        "Could not prepare a complete copy of the cookies of " + src.display_name + " (profile: " + src.profile_name +
+        "); using the profile directly.");
+    return src;
 }
 
 StreamResolver::CookieSourceSnapshot StreamResolver::PrepareExecutionCookieSnapshot(
@@ -1038,6 +1135,9 @@ StreamResolver::CookieSourceSnapshot StreamResolver::PrepareExecutionCookieSnaps
     guard.Reset();
     if (!src) {
         return CookieSourceSnapshot{};
+    }
+    if (src->kind == CookieSourceKind::BrowserProfile && src->browser_name == "firefox" && !src->profile_path.empty()) {
+        return PrepareFirefoxCookieSnapshot(*src, guard);
     }
     if ((src->kind != CookieSourceKind::ConfiguredFile &&
          src->kind != CookieSourceKind::DefaultFile) ||
@@ -1056,14 +1156,7 @@ StreamResolver::CookieSourceSnapshot StreamResolver::PrepareExecutionCookieSnaps
         return no_cookie;
     }
 
-#ifdef _WIN32
-    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
-#else
-    const unsigned long pid = static_cast<unsigned long>(::getpid());
-#endif
-    const std::uint64_t seq = g_temp_cookies_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-    const std::filesystem::path tmp_path =
-        tmp_dir / ("cookies-" + std::to_string(pid) + "-" + std::to_string(seq) + ".txt");
+    const std::filesystem::path tmp_path = tmp_dir / ("cookies-" + NextTempCookiesSuffix() + ".txt");
 
 #ifdef _WIN32
     if (!std::filesystem::copy_file(src_path, tmp_path, std::filesystem::copy_options::overwrite_existing, ec) || ec) {
@@ -1184,7 +1277,10 @@ void StreamResolver::MaybeWarnAuthRequiredLocked(bool is_age_restricted) const {
     auth_warned_once_ = true;
     last_auth_warn_ = now;
 
-    const char* cookies_status = cookies_file_expired_ ? "expired" : "missing";
+    const bool file_in_use = !cookies_file_expired_ &&
+        (active_cookie_source_.kind == CookieSourceKind::ConfiguredFile ||
+         active_cookie_source_.kind == CookieSourceKind::DefaultFile);
+    const char* cookies_status = file_in_use ? "in use" : cookies_file_expired_ ? "expired" : "missing";
     std::string browsers_status;
     if (config_.cookies_from_browser == "off") {
         browsers_status = "disabled (extractor.cookies_from_browser=off)";
@@ -1196,8 +1292,11 @@ void StreamResolver::MaybeWarnAuthRequiredLocked(bool is_age_restricted) const {
 
     std::string msg;
     if (is_age_restricted) {
+        if (active_cookie_source_.kind == CookieSourceKind::BrowserProfile) {
+            browsers_status = active_cookie_source_.display_name + " (" + active_cookie_source_.profile_name + ") is in use";
+        }
         msg = "YouTube requires age verification on this video (\"Sign in to confirm your age\").\n"
-              "No usable YouTube cookies were found (cookies.txt: " + std::string(cookies_status) +
+              "No age-verified YouTube account was found (cookies.txt: " + std::string(cookies_status) +
               "; browsers checked: " + browsers_status + ").\n"
               "Fix: sign in to YouTube with an adult-verified secondary Google account in Firefox on this machine (same OS user that runs the server),\n"
               "or export cookies.txt from a private browser window with an adult-verified account and place it at scriptfiles/SampAudioStream/cookies.txt.\n"
@@ -1210,6 +1309,9 @@ void StreamResolver::MaybeWarnAuthRequiredLocked(bool is_age_restricted) const {
               "or export cookies.txt from a private browser window and place it at scriptfiles/SampAudioStream/cookies.txt.\n"
               "Step-by-step guide: docs/youtube-cookies.md";
     }
+    if (config_.cookies_from_browser != "off") {
+        msg += "\nNo server restart is needed: a new browser login is used on the next blocked video, in about a minute.";
+    }
     bool running_as_root = g_simulate_root_uid_for_testing.load(std::memory_order_acquire);
 #ifndef _WIN32
     if (!running_as_root && ::geteuid() == 0) {
@@ -1221,6 +1323,40 @@ void StreamResolver::MaybeWarnAuthRequiredLocked(bool is_age_restricted) const {
                "Run the server as the same OS user that uses the browser (recommended), or use cookies.txt.";
     }
     Logger::Instance().Warn(msg);
+}
+
+void StreamResolver::SetLoginStateLocked(LoginState state) {
+    if (state == login_state_) {
+        return;
+    }
+    const LoginState previous = login_state_;
+    login_state_ = state;
+    if (state == LoginState::Missing) {
+        pending_login_changes_.push_back(LoginChange{false, {}});
+    } else if (previous == LoginState::Missing) {
+        const CookieSourceSnapshot& src = active_cookie_source_;
+        std::string source = "cookies.txt";
+        if (src.kind == CookieSourceKind::BrowserProfile) {
+            source = src.display_name + " (" + src.profile_name + ")";
+        } else if (src.kind == CookieSourceKind::ConfiguredFile) {
+            source = PathToUtf8(std::filesystem::path(src.file_path).filename());
+        }
+        pending_login_changes_.push_back(LoginChange{true, std::move(source)});
+    }
+}
+
+void StreamResolver::ConfirmLoginWorks(const CookieSourceSnapshot& source) {
+    // Another request may have refused or replaced this source while the call ran; its result is newer.
+    std::lock_guard<std::mutex> lock(cookie_mutex_);
+    if (active_cookie_source_.kind == source.kind && active_cookie_source_.generation == source.generation &&
+        !cookies_file_expired_) {
+        SetLoginStateLocked(LoginState::Working);
+    }
+}
+
+std::vector<StreamResolver::LoginChange> StreamResolver::TakeLoginChanges() {
+    std::lock_guard<std::mutex> lock(cookie_mutex_);
+    return std::exchange(pending_login_changes_, {});
 }
 
 bool StreamResolver::LooksLikeUrl(const std::string& input) {
@@ -2125,6 +2261,7 @@ ResolveResult StreamResolver::ResolveUncached(const std::string& url_or_query, c
     if (!yt_ok) {
         if (auth_required) {
             res.error = ErrorCode::AuthRequired;
+            res.age_restricted = age_restricted;
             res.error_message = age_restricted
                 ? "YouTube age restriction requires an adult-verified account on this server; see the server log"
                 : "YouTube requires sign-in on this server; see the server log";
@@ -2756,7 +2893,7 @@ bool ExecuteSubprocess(
         if (now >= deadline) {
             if (job) TerminateJobObject(job, 1);
             TerminateProcess(pi.hProcess, 1);
-            out_stderr = "Extractor timed out";
+            out_stderr = kExtractorTimedOut;
             break;
         }
         DWORD wait_ms = static_cast<DWORD>(std::min<long long>(
@@ -2922,7 +3059,7 @@ bool ExecuteSubprocess(
         if (now >= deadline) {
             kill(-pid, SIGKILL);
             kill(pid, SIGKILL);
-            out_stderr = "Extractor timed out";
+            out_stderr = kExtractorTimedOut;
             break;
         }
 
@@ -3326,10 +3463,25 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
         return false;
     }
 
+    // Set when YouTube only asks for an age-verified account, which says nothing against the login in use.
     bool age_restricted = false;
     if (!IsYouTubeAuthChallenge(out_stderr, &age_restricted)) {
         return false;
     }
+
+    const auto profile_key = [](const std::string& browser_name, const std::string& profile_path) {
+        return browser_name + ":" + profile_path;
+    };
+    const std::string refused_profile = initial_cookie.kind == CookieSourceKind::BrowserProfile
+        ? profile_key(initial_cookie.browser_name, initial_cookie.profile_path)
+        : std::string();
+    // A login that fails only because of the video passed the block.
+    const auto passed_block = [](LoginCheck check) {
+        return check == LoginCheck::VideoError || check == LoginCheck::AgeRefused;
+    };
+    const auto classify = [](const std::string& stderr_text) {
+        return ClassifyLoginFailure(stderr_text, stderr_text.rfind(kExtractorTimedOut, 0) == 0);
+    };
 
     std::unique_lock<std::mutex> lock(cookie_mutex_);
     while (cookie_discovery_in_progress_ && !IsCancelled(cancel_flag)) {
@@ -3339,7 +3491,8 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
         return false;
     }
 
-    if ((initial_cookie.kind == CookieSourceKind::ConfiguredFile ||
+    if (!age_restricted &&
+        (initial_cookie.kind == CookieSourceKind::ConfiguredFile ||
          initial_cookie.kind == CookieSourceKind::DefaultFile) &&
         active_cookie_source_.kind == initial_cookie.kind &&
         active_cookie_source_.generation == initial_cookie.generation) {
@@ -3360,7 +3513,8 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
                 default_cookies_mtime_ = mtime;
                 have_default_cookies_mtime_ = true;
                 cookies_file_expired_ = false;
-                failed_discovery_cooldown_active_ = false;
+                login_cooldown_.active = false;
+                age_cooldown_.active = false;
                 active_cookie_source_ = CookieSourceSnapshot{};
                 active_cookie_source_.kind = CookieSourceKind::DefaultFile;
                 active_cookie_source_.file_path = default_path.string();
@@ -3388,16 +3542,20 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
                 out_js_check_ms,
                 is_resolve_call,
                 &retry_cookie)) {
+            ConfirmLoginWorks(retry_cookie);
             return true;
         }
         if (IsCancelled(cancel_flag)) {
             return false;
         }
-        bool retry_age = false;
-        if (!IsYouTubeAuthChallenge(out_stderr, &retry_age)) {
+        const LoginCheck retry_check = classify(out_stderr);
+        if (!age_restricted && passed_block(retry_check)) {
+            ConfirmLoginWorks(retry_cookie);
+        }
+        if (retry_check != LoginCheck::Refused && retry_check != LoginCheck::AgeRefused) {
             return false;
         }
-        age_restricted = retry_age;
+        age_restricted = retry_check == LoginCheck::AgeRefused;
 
         lock.lock();
         while (cookie_discovery_in_progress_ && !IsCancelled(cancel_flag)) {
@@ -3406,7 +3564,8 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
         if (IsCancelled(cancel_flag)) {
             return false;
         }
-        if ((retry_cookie.kind == CookieSourceKind::ConfiguredFile ||
+        if (!age_restricted &&
+            (retry_cookie.kind == CookieSourceKind::ConfiguredFile ||
              retry_cookie.kind == CookieSourceKind::DefaultFile) &&
             active_cookie_source_.kind == retry_cookie.kind &&
             active_cookie_source_.generation == retry_cookie.generation) {
@@ -3434,6 +3593,7 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
                 out_js_check_ms,
                 is_resolve_call,
                 &retry_cookie)) {
+            ConfirmLoginWorks(retry_cookie);
             return true;
         }
         if (IsCancelled(cancel_flag)) {
@@ -3451,26 +3611,38 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
     }
 
     // If a previously pinned browser source stopped working, invalidate it so one fresh discovery can run.
-    if (initial_cookie.kind == CookieSourceKind::BrowserProfile &&
+    if (!age_restricted && initial_cookie.kind == CookieSourceKind::BrowserProfile &&
         active_cookie_source_.generation == initial_cookie.generation) {
         active_cookie_source_ = CookieSourceSnapshot{};
-        failed_discovery_cooldown_active_ = false;
+        login_cooldown_.active = false;
     }
 
+    // Looking for an age-verified account has a wait of its own, so it never delays the search for a login.
+    DiscoveryCooldown& cooldown = age_restricted ? age_cooldown_ : login_cooldown_;
     const auto now_tp = std::chrono::steady_clock::now();
-    const bool cooldown_active =
-        failed_discovery_cooldown_active_ &&
-        (now_tp - last_failed_discovery_) < std::chrono::minutes(30);
-    if (config_.cookies_from_browser == "off" || cooldown_active) {
+    // During the cooldown only an early retry is possible: at most one per interval, limited to the
+    // profiles whose cookies changed since they were last checked (a new login, for example).
+    const bool early_retry =
+        cooldown.active &&
+        (now_tp - cooldown.last_full) < std::chrono::milliseconds(cookie_discovery_cooldown_ms_.load());
+    const bool early_retry_too_soon =
+        early_retry &&
+        (now_tp - cooldown.last_attempt_end) < std::chrono::milliseconds(cookie_early_retry_interval_ms_.load());
+    const auto fail_without_login_locked = [&](bool login_missing) {
+        if (login_missing && !age_restricted) {
+            SetLoginStateLocked(LoginState::Missing);
+        }
         MaybeWarnAuthRequiredLocked(age_restricted);
         out_auth_required = true;
         out_age_restricted = age_restricted;
         return false;
+    };
+    if (config_.cookies_from_browser == "off" || early_retry_too_soon) {
+        return fail_without_login_locked(!early_retry_too_soon || !cooldown.inconclusive);
     }
 
     // Become the single discovery leader for all concurrently blocked requests.
     cookie_discovery_in_progress_ = true;
-    cookie_discovery_count_.fetch_add(1);
     struct DiscoveryGuard {
         std::unique_lock<std::mutex>& lk;
         bool& in_progress;
@@ -3483,14 +3655,55 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
             cv.notify_all();
         }
     } discovery_guard{lock, cookie_discovery_in_progress_, cookie_cv_};
+    const auto checked_before = early_retry
+        ? cooldown.checked
+        : std::unordered_map<std::string, BrowserCookieSignature>{};
     lock.unlock();
 
-    const std::vector<BrowserCookieCandidate> candidates = DiscoverBrowserCookieCandidates();
+    // The cookie signatures read here, before any attempt, are the ones remembered after a failure, so a
+    // login made while the attempts run still counts as a change later.
+    std::vector<BrowserCookieCandidate> candidates = DiscoverBrowserCookieCandidates();
+    const auto candidate_key = [&](const BrowserCookieCandidate& c) {
+        return profile_key(c.browser_name, c.profile_path);
+    };
+    if (age_restricted && !refused_profile.empty()) {
+        candidates.erase(
+            std::remove_if(
+                candidates.begin(),
+                candidates.end(),
+                [&](const BrowserCookieCandidate& c) { return candidate_key(c) == refused_profile; }),
+            candidates.end());
+    }
+    if (early_retry) {
+        candidates.erase(
+            std::remove_if(
+                candidates.begin(),
+                candidates.end(),
+                [&](const BrowserCookieCandidate& c) {
+                    const auto it = checked_before.find(candidate_key(c));
+                    return it != checked_before.end() && it->second == c.signature;
+                }),
+            candidates.end());
+        if (candidates.empty()) {
+            lock.lock();
+            return fail_without_login_locked(true);
+        }
+        Logger::Instance().Debug(
+            "Browser cookies changed since the last failed check; trying " +
+            std::to_string(std::min<std::size_t>(candidates.size(), 4)) + " browser profile(s) again.");
+    }
+    cookie_discovery_count_.fetch_add(1);
     const std::size_t max_candidates = std::min<std::size_t>(candidates.size(), 4);
     const int total_budget_ms = std::max(1, cookie_discovery_budget_ms_.load());
     const auto discovery_deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(total_budget_ms);
-    std::string checked_summary;
+    std::vector<std::string> checked_labels;
+    // Firefox profiles that could not be checked: a network error, a timeout or no time left. They are not remembered
+    // as refused. The other browsers fail on their own too often (cookie encryption) for this to mean anything.
+    std::unordered_set<std::string> unchecked_profiles;
+    const auto note_if_firefox = [&](const BrowserCookieCandidate& c) {
+        if (c.browser_name == "firefox") unchecked_profiles.insert(candidate_key(c));
+    };
 
     for (std::size_t i = 0; i < max_candidates; ++i) {
         if (IsCancelled(cancel_flag)) {
@@ -3502,15 +3715,13 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
             Logger::Instance().Debug(
                 "YouTube browser cookie discovery reached the " +
                 std::to_string(std::max(1, total_budget_ms / 1000)) + " s total timeout cap.");
+            for (std::size_t j = i; j < max_candidates; ++j) note_if_firefox(candidates[j]);
             break;
         }
         const int cand_timeout_ms = static_cast<int>(std::min<long long>(timeout_ms, rem_ms));
 
         const auto& c = candidates[i];
-        if (!checked_summary.empty()) {
-            checked_summary += ", ";
-        }
-        checked_summary += c.display_name + " (" + c.profile_name + ")";
+        checked_labels.push_back(c.display_name + " (" + c.profile_name + ")");
 
         CookieSourceSnapshot cand;
         cand.kind = CookieSourceKind::BrowserProfile;
@@ -3534,7 +3745,11 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
             out_js_check_ms ? &cand_js_ms : nullptr,
             is_resolve_call,
             &cand);
-        if (cand_ok) {
+        if (!cand_ok && IsCancelled(cancel_flag)) {
+            return false;
+        }
+        const LoginCheck cand_check = classify(cand_stderr);
+        if (cand_ok || (!age_restricted && passed_block(cand_check))) {
             out_stdout = std::move(cand_stdout);
             out_stderr = std::move(cand_stderr);
             if (out_runtime_name) {
@@ -3546,17 +3761,24 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
             lock.lock();
             cand.generation = ++cookie_state_generation_;
             active_cookie_source_ = cand;
-            failed_discovery_cooldown_active_ = false;
+            login_cooldown_.active = false;
+            age_cooldown_.active = false;
             cookies_file_expired_ = false;
+            SetLoginStateLocked(LoginState::Working);
+            if (!cand_ok && cand_check == LoginCheck::AgeRefused) {
+                out_auth_required = true;
+                out_age_restricted = true;
+                MaybeWarnAuthRequiredLocked(true);
+            }
             lock.unlock();
             Logger::Instance().Info(
                 "YouTube challenged this server's IP; using cookies from " + cand.display_name +
                 " (profile: " + cand.profile_name +
                 "). The account logged in there is used for YouTube requests; a secondary account is recommended.");
-            return true;
+            return cand_ok;
         }
-        if (IsCancelled(cancel_flag)) {
-            return false;
+        if (cand_check == LoginCheck::Inconclusive) {
+            note_if_firefox(c);
         }
         Logger::Instance().Debug(
             "YouTube browser cookie candidate " + cand.display_name +
@@ -3565,17 +3787,40 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
     }
 
     lock.lock();
-    if (active_cookie_source_.kind == CookieSourceKind::BrowserProfile) {
-        active_cookie_source_ = CookieSourceSnapshot{};
+    if (!age_restricted) {
+        if (active_cookie_source_.kind == CookieSourceKind::BrowserProfile) {
+            active_cookie_source_ = CookieSourceSnapshot{};
+        }
+        ++cookie_state_generation_;
     }
-    ++cookie_state_generation_;
-    failed_discovery_cooldown_active_ = true;
-    last_failed_discovery_ = std::chrono::steady_clock::now();
-    last_checked_browsers_summary_ = checked_summary.empty() ? std::string("none") : checked_summary;
-    out_auth_required = true;
-    out_age_restricted = age_restricted;
-    MaybeWarnAuthRequiredLocked(age_restricted);
-    return false;
+    cooldown.last_attempt_end = std::chrono::steady_clock::now();
+    cooldown.inconclusive = !unchecked_profiles.empty();
+    const auto remember = [&](const BrowserCookieCandidate& c) {
+        if (unchecked_profiles.count(candidate_key(c)) == 0) cooldown.checked[candidate_key(c)] = c.signature;
+    };
+    if (early_retry) {
+        // The cooldown keeps its original deadline. Changed profiles left untested (over the candidate or
+        // time limit) keep their old signature, so the next early retry picks them up.
+        for (std::size_t i = 0; i < checked_labels.size(); ++i) {
+            remember(candidates[i]);
+        }
+    } else {
+        cooldown.active = true;
+        cooldown.last_full = cooldown.last_attempt_end;
+        last_checked_browsers_summary_ = "none";
+        cooldown.checked.clear();
+        for (const auto& c : candidates) {
+            remember(c);
+        }
+    }
+    for (const auto& label : checked_labels) {
+        if (last_checked_browsers_summary_ == "none") {
+            last_checked_browsers_summary_ = label;
+        } else if (last_checked_browsers_summary_.find(label) == std::string::npos) {
+            last_checked_browsers_summary_ += ", " + label;
+        }
+    }
+    return fail_without_login_locked(!cooldown.inconclusive);
 }
 
 std::size_t StreamResolver::PruneYtDlpCacheDir(

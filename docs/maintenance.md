@@ -57,11 +57,12 @@ Some platform behaviour is handled by the plugin itself rather than by `yt-dlp`:
 | libmp3lame (CMake port) | commit + SHA256 (`URL`) |
 | dr_libs (`dr_flac.h`, `dr_wav.h`, `dr_mp3.h`) | commit + SHA256 (`URL`) |
 | stb (`stb_vorbis.c`) | commit + SHA256 (`URL`) |
+| SQLite (amalgamation) | version + SHA3-256 (`URL`) |
 
-Builds are reproducible: these do not change unless the pins are edited, so there is no need to update them on a schedule. The exception is **security**: `dr_libs`, `stb_vorbis`, `fdk-aac` and `opus` decode data downloaded from the internet, and `stb_vorbis` and `dr_libs` have had CVEs in the past.
+Builds are reproducible: these do not change unless the pins are edited, so there is no need to update them on a schedule. The exception is **security**: `dr_libs`, `stb_vorbis`, `fdk-aac` and `opus` decode data downloaded from the internet, and `stb_vorbis` and `dr_libs` have had CVEs in the past. SQLite only opens copies of the Firefox cookie database of the server's own user, never data from the internet, so it is left out of the weekly check: update it by hand only for a security advisory about reading database files, or whenever you like.
 
-- The weekly `dependencies.yml` run lists newer **releases** in the "Pinned library updates available" issue (see section 3): new tags for `GIT_TAG` pins; for `dr_libs`, a new per-header release tag (`flac-*`, `wav-*`, `mp3-*`) beyond the header version we use; for `stb`, a new `stb_vorbis.c` version. Development commits alone are not reported. Review the list once or twice a year, or right away when an advisory is published.
-- For `URL` pins, update both the commit in the URL and `URL_HASH` (`cmake -E sha256sum <archive>`).
+- The weekly `dependencies.yml` run lists newer **releases** in the "Pinned library updates available" issue (see section 3): new tags for `GIT_TAG` pins; for `dr_libs`, a new per-header release tag (`flac-*`, `wav-*`, `mp3-*`) beyond the header version we use; for `stb`, a new `stb_vorbis.c` version (SQLite is not checked, see above). Development commits alone are not reported. Review the list once or twice a year, or right away when an advisory is published.
+- For `URL` pins, update both the commit in the URL and `URL_HASH` (`cmake -E sha256sum <archive>`). For SQLite, take the year and version in the URL and the SHA3-256 hash from `https://sqlite.org/download.html`.
 
 ### 2.4 Platform SDKs (`cmake/sdk-pins.txt`)
 

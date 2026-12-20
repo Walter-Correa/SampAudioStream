@@ -9,8 +9,8 @@
  * Commands:
  *   /audiomenu  or  /sa   - Open the interactive SampAudioStream Control Center
  *
- * Demonstrates ALL 91 SA_* natives, hooked PlayAudioStreamForPlayer / Stop,
- * and ALL 21 plugin callbacks cleanly from in-game menus (no shadow arrays).
+ * Demonstrates ALL 96 SA_* natives, hooked PlayAudioStreamForPlayer / Stop,
+ * and ALL 22 plugin callbacks cleanly from in-game menus (no shadow arrays).
  *
  * Server Folders (plugin config):
  *  - audio.music_dir (scriptfiles/SampAudioStream/music): local music library browsed in
@@ -4397,6 +4397,30 @@ public OnAudioStreamChannelReconnecting(channelid, attempt, wait_ms, E_SA_ERROR_
     }
     printf("[SampAudioStream] Channel #%d network failure (%d): %s - retry %d in %d ms.",
         channelid, _:error_code, error_message, attempt, wait_ms);
+    return 1;
+}
+
+// 2.6.0: YouTube asks the server for a login and none works, or the login is back; warn the admins
+public OnAudioStreamLoginChange(bool:working, const source[])
+{
+    new msg[144];
+    if (working)
+    {
+        format(msg, sizeof(msg), "{00FF66}[SampAudioStream] {FFFFFF}YouTube login is working again (%s).", source);
+    }
+    else
+    {
+        format(msg, sizeof(msg), "{FF4444}[SampAudioStream] {FFFFFF}YouTube asks for a login: sign in on the server's browser.");
+    }
+    for (new i = 0; i < MAX_PLAYERS; i++)
+    {
+        if (IsPlayerConnected(i) && IsPlayerAdmin(i))
+        {
+            SendClientMessage(i, -1, msg);
+        }
+    }
+    if (working) printf("[SampAudioStream] YouTube login is working again: %s", source);
+    else print("[SampAudioStream] YouTube login stopped working: sign in again on the server's browser.");
     return 1;
 }
 

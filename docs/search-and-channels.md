@@ -168,7 +168,7 @@ Enable non-destructive playlist mode per channel with `SA_SetAudioStreamChannelP
 | `Clear` | Clears the list, sets `playlist_pos = -1`, and stops playback if the active track came from the list |
 | `Stop` | Stops playback while preserving both the list and `playlist_pos` |
 | Playlist Import | Appends entries to the list (auto-starting from the first imported item if stopped without a current item) |
-| Track Error | Skips to the next item (never loops the failing track); 5 consecutive errors still stop the channel |
+| Track Error | Skips to the next item (never loops the failing track); 5 consecutive errors still stop the channel. If most of them were YouTube asking for a login (age-restricted videos do not count), the channel tries again from the first refused track when a player joins it (at most once per minute) or after a restart; Stop, Clear, a new play/queue or leaving playlist mode cancels that |
 
 ### Local Music Library (`audio.music_dir` & `library://`)
 Place audio files directly in `audio.music_dir` (default `"scriptfiles/SampAudioStream/music"`) or inside **depth-1 subfolders** (deeper subfolders and empty folders are ignored). Call `SA_RefreshAudioLibrary()` to index up to `200` folders and `1000` tracks per folder (sorted case-insensitively, filtered to `.mp3`, `.ogg`, `.opus`, `.wav`, `.flac`, `.aac`, `.m4a` and representable in `scripting.pawn_text_encoding`), then enumerate with `SA_GetAudioLibraryFolderCount`, `SA_GetAudioLibraryFolder`, and `SA_GetAudioLibraryTrack`:

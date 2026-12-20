@@ -1,6 +1,6 @@
 # Complete API Reference
 
-Exhaustive technical reference for **`SampAudioStream.inc`** (`v2.5.1`), covering all **91 `SA_*` natives**, **2 hooked standard natives**, **21 callbacks**, **6 enums**, and constants.
+Exhaustive technical reference for **`SampAudioStream.inc`** (`v2.6.0`), covering all **96 `SA_*` natives**, **2 hooked standard natives**, **22 callbacks**, **6 enums**, and constants.
 
 ---
 
@@ -534,7 +534,7 @@ Seeks the currently playing or paused non-live track with known duration (`0 <= 
 ```pawn
 native SA_SetAudioStreamChannelLoop(channelid, E_SA_CHANNEL_LOOP_MODE:mode);
 ```
-Sets loop behavior on natural track completion (`SA_CHANNEL_LOOP_OFF`, `SA_CHANNEL_LOOP_TRACK`, or `SA_CHANNEL_LOOP_QUEUE`). Track failures do **not** re-queue via loop (preventing broken-link loops); 5 consecutive failures without a successful `TrackStart` automatically stop the channel.
+Sets loop behavior on natural track completion (`SA_CHANNEL_LOOP_OFF`, `SA_CHANNEL_LOOP_TRACK`, or `SA_CHANNEL_LOOP_QUEUE`). Track failures do **not** re-queue via loop (preventing broken-link loops); 5 consecutive failures without a successful `TrackStart` automatically stop the channel. A playlist channel that stops mostly because YouTube asks for a login (`SA_ERR_AUTH_REQUIRED`) tries again from the first refused track when a player joins it (at most once per minute) or after a server restart. Age-restricted videos report the same code but do not count: they are failures of the video, not of the login.
 
 ### `SA_GetAudioStreamChannelLoop`
 ```pawn
@@ -949,6 +949,24 @@ forward OnAudioStreamChannelPlaylistQueued(channelid, added, E_SA_ERROR_CODE:err
 ```
 Fired on the main thread when a `SA_QueueChannelAudioStreamPlaylist` operation finishes. On success, `added > 0` indicates how many tracks were started/queued, `error_code == SA_ERR_NONE`, and `error_message` is empty. If extraction fails, the queue was already full (`"Channel queue is full"`), or a stopped channel could not start its first track because the concurrency limit was reached (`"Maximum concurrent transcoders reached"`), `added == 0` and `error_code` / `error_message` (`SA_ERR_INTERNAL_ERROR` for queue/limit failures) describe the reason. Not fired if `channelid` is destroyed while extraction is running.
 
+### `OnAudioStreamLoginChange`
+```pawn
+forward OnAudioStreamLoginChange(bool:working, const source[]);
+```
+Fired (`2.6.0`) once when YouTube asks for a login and no source has one that works (`working` is `false` and `source` is empty), and once when the login works again (`working` is `true`). Then `source` names where it came from: the browser and profile, such as `Firefox (a1b2c3d4.default)`, or the cookies file name, such as `cookies.txt`. It never holds a full path.
+* **It depends on requests:** the plugin only finds out when someone plays a YouTube video, so the callback comes with that request, not at the moment the login expires or is renewed.
+* **After a start:** if the login is already missing, `false` arrives with the first blocked request. A login that works from the start fires nothing. A change found before the gamemode loads is delivered after it loads, and a GMX does not repeat it.
+* **Not fired for** age-restricted videos, cancelled requests, timeouts or other errors.
+
+```pawn
+public OnAudioStreamLoginChange(bool:working, const source[])
+{
+    if (working) printf("YouTube login is working again: %s", source);
+    else print("YouTube login stopped working: sign in again on the server's browser.");
+    return 1;
+}
+```
+
 ### `OnAudioStreamLiveTitleChange`
 ```pawn
 forward OnAudioStreamLiveTitleChange(playerid, streamid, const title[]);
@@ -996,9 +1014,9 @@ public OnAudioStreamChannelLiveTitleChange(channelid, const title[])
 ### Constants
 ```pawn
 #define SAMPAUDIOSTREAM_VERSION_MAJOR  (2)
-#define SAMPAUDIOSTREAM_VERSION_MINOR  (5)
-#define SAMPAUDIOSTREAM_VERSION_PATCH  (1)
-#define SAMPAUDIOSTREAM_VERSION_STRING "2.5.1"
+#define SAMPAUDIOSTREAM_VERSION_MINOR  (6)
+#define SAMPAUDIOSTREAM_VERSION_PATCH  (0)
+#define SAMPAUDIOSTREAM_VERSION_STRING "2.6.0"
 
 #define INVALID_AUDIO_STREAM_ID  (-1)
 #define INVALID_AUDIO_CHANNEL_ID (-1)

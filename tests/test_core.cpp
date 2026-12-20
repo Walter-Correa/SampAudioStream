@@ -14,6 +14,7 @@
 #include "sampaudiostream/runtime/platform_host.hpp"
 
 #include <asio.hpp>
+#include <sqlite3.h>
 
 #include <algorithm>
 #include <array>
@@ -27,8 +28,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -659,6 +662,9 @@ public:
     std::vector<MockChannelReconnectEvent> channel_reconnect_events;
     std::vector<MockLiveTitleEvent> live_title_events;
     std::vector<MockChannelLiveTitleEvent> channel_live_title_events;
+    std::vector<std::string> login_changes; // "down" or "up:<source>"
+    std::function<void()> on_login_change;
+    bool tracks_gamemode{false};
     std::vector<std::string> callback_names;
     mutable std::thread::id expected_host_thread{std::this_thread::get_id()};
     mutable std::atomic<bool> get_ip_off_main_thread{false};
@@ -670,6 +676,7 @@ public:
     std::string GetServerBindIp() const override { return "127.0.0.1"; }
     std::int32_t GetMaxPlayers() const override { return max_players_override; }
     bool TracksDisconnectEvents() const override { return false; }
+    bool TracksGameModeLifecycle() const override { return tracks_gamemode; }
 
     bool IsPlayerConnected(PlayerId player_id) const override {
         if (std::this_thread::get_id() != expected_host_thread) {
@@ -922,6 +929,11 @@ public:
                 std::lock_guard<std::mutex> lock(mtx);
                 channel_live_title_events.push_back({*cid, *title});
             }
+        } else if (name == "OnAudioStreamLoginChange") {
+            TEST_CHECK(std::this_thread::get_id() == expected_host_thread);
+            TEST_CHECK(args.size() == 2);
+            login_changes.push_back((std::get<std::int32_t>(args[0]) != 0 ? "up:" : "down") + std::get<std::string>(args[1]));
+            if (on_login_change) on_login_change();
         }
     }
 };
@@ -18891,6 +18903,2291 @@ void TestRound81LiveStreamNames() {
     std::cout << "[PASS] TestRound81LiveStreamNames\n";
 }
 
+void TestRound82BrowserLoginWithoutRestart() {
+    // After a failed browser cookie discovery the plugin waits 30 minutes before trying every browser again, but a
+    // profile whose cookies change in the meantime (a new login) is tried on the next blocked request.
+    struct TestEnvGuards {
+        bool prev_debug{Logger::Instance().IsDebugEnabled()};
+        ~TestEnvGuards() {
+            SetBrowserCookieSearchBaseDirsForTesting(false);
+            HttpClient::SetSecurityPolicy({});
+            Logger::Instance().Flush();
+            Logger::Instance().SetDebugEnabled(prev_debug);
+            Logger::Instance().SetSink(nullptr);
+        }
+    } env_guard;
+
+    std::mutex log_mtx;
+    std::vector<std::pair<LogSeverity, std::string>> logs;
+    Logger::Instance().SetDebugEnabled(false);
+    Logger::Instance().SetSink([&](LogSeverity sev, const std::string& msg) {
+        std::lock_guard<std::mutex> lk(log_mtx);
+        logs.emplace_back(sev, msg);
+    });
+    auto clear_logs = [&]() {
+        Logger::Instance().Flush();
+        std::lock_guard<std::mutex> lk(log_mtx);
+        logs.clear();
+    };
+    auto count_logs = [&](LogSeverity sev, const std::string& needle) -> int {
+        Logger::Instance().Flush();
+        std::lock_guard<std::mutex> lk(log_mtx);
+        int n = 0;
+        for (const auto& kv : logs) {
+            if (kv.first == sev && kv.second.find(needle) != std::string::npos) ++n;
+        }
+        return n;
+    };
+
+    const std::filesystem::path temp_root = std::filesystem::temp_directory_path() / "sampaudiostream_r82_tests";
+    std::error_code fec;
+    std::filesystem::remove_all(temp_root, fec);
+    const std::filesystem::path bin_dir = temp_root / "bin";
+    std::filesystem::create_directories(bin_dir, fec);
+#ifdef _WIN32
+    const std::filesystem::path fake_ext = bin_dir / "yt-dlp.exe";
+#else
+    const std::filesystem::path fake_ext = bin_dir / "yt-dlp";
+#endif
+    { std::ofstream f(fake_ext, std::ios::binary); f << std::string(128 * 1024, 'y'); }
+#ifndef _WIN32
+    std::filesystem::permissions(fake_ext, std::filesystem::perms::owner_exec, std::filesystem::perm_options::add, fec);
+#endif
+    HttpClient::SetSecurityPolicy(HttpSecurityPolicy{true, "127.0.0.1", "127.0.0.1", 0});
+
+    auto make_cfg = [&](const std::filesystem::path& base_dir) {
+        PluginConfig cfg;
+        cfg.bind_ip = "127.0.0.1";
+        cfg.public_ip = "127.0.0.1";
+        cfg.http_port = "0";
+        cfg.base_dir = base_dir.string();
+        cfg.bin_dir = bin_dir.string();
+        cfg.auto_download_extractor = false;
+        cfg.auto_update_extractor = false;
+        cfg.enable_js_runtime = false;
+        cfg.allow_private_network_urls = true;
+        return cfg;
+    };
+
+    // Every write gets a different, increasing time, so a change never depends on the file system's precision.
+    std::atomic<int> mtime_step{0};
+    const auto mtime_base = std::filesystem::file_time_type::clock::now() - std::chrono::hours(1);
+    auto write_cookies = [&](const std::filesystem::path& profile_dir, const char* file_name) {
+        std::error_code ec;
+        std::filesystem::create_directories(profile_dir, ec);
+        { std::ofstream ofs(profile_dir / file_name, std::ios::binary | std::ios::trunc); ofs << "FAKE_COOKIE_DB"; }
+        std::filesystem::last_write_time(
+            profile_dir / file_name, mtime_base + std::chrono::seconds(mtime_step.fetch_add(1)), ec);
+        TEST_CHECK(!ec);
+    };
+    const std::string valid_media_json =
+        "{\"id\":\"r82vid\",\"title\":\"Track 82\",\"format_id\":\"251\",\"available_at\":1,"
+        "\"url\":\"http://127.0.0.1:18080/media.webm\",\"acodec\":\"opus\",\"ext\":\"webm\"}";
+
+    // One resolver with its own fake browsers. `logged_in` holds the browser specs whose cookies work.
+    struct Scenario {
+        std::filesystem::path appdata;
+        std::filesystem::path localappdata;
+        PluginConfig cfg;
+        ThreadPool pool{1};
+        BinaryManager bm;
+        MetadataCache cache{32, 300};
+        StreamResolver resolver;
+        std::mutex mtx;
+        std::set<std::string> logged_in;
+        std::vector<std::string> browser_calls;
+        int plain_calls{0};
+        int url_seq{0};
+
+        Scenario(const std::filesystem::path& root, const PluginConfig& c)
+            : appdata(root / "appdata"), localappdata(root / "localappdata"), cfg(c), bm(cfg), resolver(cfg, bm, cache) {
+            std::error_code ec;
+            std::filesystem::create_directories(appdata, ec);
+            std::filesystem::create_directories(localappdata, ec);
+            SetBrowserCookieSearchBaseDirsForTesting(true, {appdata.string(), localappdata.string(), std::string()});
+            bm.InitializeAsync(pool);
+            TEST_CHECK(bm.WaitUntilSettled(std::chrono::seconds(2)));
+        }
+        std::filesystem::path Firefox(const std::string& name) const {
+            return (appdata / "Mozilla" / "Firefox" / "Profiles" / name).make_preferred();
+        }
+        std::filesystem::path Chrome() const {
+            return (localappdata / "Google" / "Chrome" / "User Data" / "Default").make_preferred();
+        }
+        ResolveResult Next() {
+            return resolver.Resolve("https://www.youtube.com/watch?v=r82_" + std::to_string(url_seq++));
+        }
+        std::vector<std::string> TakeBrowserCalls() {
+            std::lock_guard<std::mutex> lk(mtx);
+            return std::exchange(browser_calls, {});
+        }
+    };
+    auto make_scenario = [&](const std::string& name, const std::string& cookies_from_browser = "auto") {
+        clear_logs();
+        const std::filesystem::path root = temp_root / name;
+        std::filesystem::create_directories(root / "base", fec);
+        PluginConfig cfg = make_cfg(root / "base");
+        cfg.cookies_from_browser = cookies_from_browser;
+        auto s = std::make_unique<Scenario>(root, cfg);
+        Scenario* sp = s.get();
+        s->resolver.SetYtDlpTestHook([sp, &valid_media_json](
+            const std::vector<std::string>& args, std::string& out_stdout, std::string& out_stderr, int,
+            const std::atomic<bool>*) -> bool {
+            std::lock_guard<std::mutex> lk(sp->mtx);
+            const auto it = std::find(args.begin(), args.end(), "--cookies-from-browser");
+            const std::string spec = (it != args.end() && it + 1 != args.end()) ? *(it + 1) : std::string();
+            const bool has_file = std::find(args.begin(), args.end(), "--cookies") != args.end();
+            if (spec.empty()) ++sp->plain_calls; else sp->browser_calls.push_back(spec);
+            if (has_file || (!spec.empty() && sp->logged_in.count(spec) != 0)) {
+                out_stdout = valid_media_json;
+                return true;
+            }
+            out_stderr = "ERROR: [youtube] r82: Sign in to confirm you're not a bot";
+            return false;
+        });
+        return s;
+    };
+    auto expect_auth_required = [](const ResolveResult& r) {
+        TEST_CHECK(!r.success && r.error == ErrorCode::AuthRequired);
+    };
+
+    TEST_PHASE("1. A login after a failed discovery works on the next blocked request");
+    {
+        auto s = make_scenario("case1");
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        const std::string spec = "firefox:" + s->Firefox("a.default").string();
+        expect_auth_required(s->Next());
+        TEST_CHECK(s->resolver.GetCookieDiscoveryCountForTesting() == 1);
+        TEST_CHECK(s->TakeBrowserCalls() == std::vector<std::string>{spec});
+        TEST_CHECK(count_logs(LogSeverity::Warning, "No server restart is needed") == 1);
+
+        s->resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+        s->logged_in.insert(spec);
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        TEST_CHECK(s->Next().success);
+        TEST_CHECK(s->resolver.GetCookieDiscoveryCountForTesting() == 2);
+        TEST_CHECK(count_logs(LogSeverity::Info, "using cookies from Firefox") == 1);
+
+        // Pinned from here on: the next request goes straight to the browser.
+        const int plain_before = s->plain_calls;
+        TEST_CHECK(s->Next().success);
+        TEST_CHECK(s->plain_calls == plain_before);
+        TEST_CHECK(s->resolver.GetCookieDiscoveryCountForTesting() == 2);
+    }
+
+    TEST_PHASE("2. Nothing changed: no browser is tried again, even after the interval");
+    {
+        auto s = make_scenario("case2");
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        write_cookies(s->Chrome() / "Network", "Cookies");
+        expect_auth_required(s->Next());
+        TEST_CHECK(s->TakeBrowserCalls().size() == 2);
+        s->resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+        const int plain_before = s->plain_calls;
+        expect_auth_required(s->Next());
+        // A profile that disappears is not a change either.
+        std::filesystem::remove_all(s->Chrome(), fec);
+        expect_auth_required(s->Next());
+        TEST_CHECK(s->TakeBrowserCalls().empty());
+        TEST_CHECK(s->plain_calls == plain_before + 2);
+        TEST_CHECK(s->resolver.GetCookieDiscoveryCountForTesting() == 1);
+        TEST_CHECK(count_logs(LogSeverity::Warning, "docs/youtube-cookies.md") == 1);
+    }
+
+    TEST_PHASE("3. A change is tried only once the interval has passed");
+    {
+        auto s = make_scenario("case3");
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        const std::string spec = "firefox:" + s->Firefox("a.default").string();
+        expect_auth_required(s->Next());
+        s->TakeBrowserCalls();
+        s->logged_in.insert(spec);
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        expect_auth_required(s->Next()); // Default interval: 60 s
+        TEST_CHECK(s->TakeBrowserCalls().empty());
+        TEST_CHECK(s->resolver.GetCookieDiscoveryCountForTesting() == 1);
+
+        s->resolver.SetCookieEarlyRetryIntervalMsForTesting(150);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        TEST_CHECK(s->Next().success);
+        TEST_CHECK(s->resolver.GetCookieDiscoveryCountForTesting() == 2);
+    }
+
+    TEST_PHASE("4. A profile created during the wait is found");
+    {
+        auto s = make_scenario("case4");
+        expect_auth_required(s->Next()); // No browser at all yet
+        TEST_CHECK(s->TakeBrowserCalls().empty());
+        s->resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+        const std::string spec = "firefox:" + s->Firefox("new.default").string();
+        s->logged_in.insert(spec);
+        write_cookies(s->Firefox("new.default"), "cookies.sqlite");
+        TEST_CHECK(s->Next().success);
+        TEST_CHECK(s->TakeBrowserCalls() == std::vector<std::string>{spec});
+    }
+
+    TEST_PHASE("5. Only the changed profiles are tried, four at a time");
+    {
+        auto s = make_scenario("case5");
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        write_cookies(s->Firefox("b.default"), "cookies.sqlite");
+        expect_auth_required(s->Next());
+        TEST_CHECK(s->TakeBrowserCalls().size() == 2);
+        s->resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        expect_auth_required(s->Next());
+        TEST_CHECK(s->TakeBrowserCalls() == std::vector<std::string>{"firefox:" + s->Firefox("a.default").string()});
+
+        // Five new profiles: four now (newest first), the one left over on the next early retry, then none.
+        for (int i = 0; i < 5; ++i) {
+            write_cookies(s->Firefox("n" + std::to_string(i) + ".default"), "cookies.sqlite");
+        }
+        expect_auth_required(s->Next());
+        TEST_CHECK(s->TakeBrowserCalls().size() == 4);
+        expect_auth_required(s->Next());
+        TEST_CHECK(s->TakeBrowserCalls() == std::vector<std::string>{"firefox:" + s->Firefox("n0.default").string()});
+        expect_auth_required(s->Next());
+        TEST_CHECK(s->TakeBrowserCalls().empty());
+    }
+
+    TEST_PHASE("6. A failed early retry does not postpone the full discovery");
+    {
+        auto s = make_scenario("case6");
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        write_cookies(s->Firefox("b.default"), "cookies.sqlite");
+        expect_auth_required(s->Next());
+        TEST_CHECK(s->TakeBrowserCalls().size() == 2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        s->resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        expect_auth_required(s->Next());
+        TEST_CHECK(s->TakeBrowserCalls().size() == 1);
+        // 350 ms after the full discovery but right after the early retry: with a 300 ms wait, every browser is due,
+        // and the one-minute interval between early retries does not hold the full discovery back.
+        s->resolver.SetCookieEarlyRetryIntervalMsForTesting(60000);
+        s->resolver.SetCookieDiscoveryCooldownMsForTesting(300);
+        expect_auth_required(s->Next());
+        TEST_CHECK(s->TakeBrowserCalls().size() == 2);
+        TEST_CHECK(s->resolver.GetCookieDiscoveryCountForTesting() == 3);
+    }
+
+    TEST_PHASE("7. A login made while the discovery runs is noticed afterwards");
+    {
+        auto s = make_scenario("case7");
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        std::atomic<int> browser_calls{0};
+        s->resolver.SetYtDlpTestHook([&](
+            const std::vector<std::string>& args, std::string& out_stdout, std::string& out_stderr, int,
+            const std::atomic<bool>*) -> bool {
+            if (std::find(args.begin(), args.end(), "--cookies-from-browser") != args.end()) {
+                if (browser_calls.fetch_add(1) > 0) {
+                    out_stdout = valid_media_json;
+                    return true;
+                }
+                write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+            }
+            out_stderr = "ERROR: [youtube] r82: Sign in to confirm you're not a bot";
+            return false;
+        });
+        expect_auth_required(s->Next());
+        TEST_CHECK(browser_calls.load() == 1);
+        s->resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+        TEST_CHECK(s->Next().success);
+        TEST_CHECK(browser_calls.load() == 2);
+    }
+
+    TEST_PHASE("8. Three blocked requests at once share one early retry");
+    for (const bool login_works : {true, false}) {
+        auto s = make_scenario(login_works ? "case8_ok" : "case8_fail");
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        std::atomic<bool> after_login{false};
+        std::atomic<int> plain_waiting{0};
+        std::atomic<int> browser_calls{0};
+        s->resolver.SetYtDlpTestHook([&](
+            const std::vector<std::string>& args, std::string& out_stdout, std::string& out_stderr, int,
+            const std::atomic<bool>*) -> bool {
+            if (std::find(args.begin(), args.end(), "--cookies-from-browser") != args.end()) {
+                ++browser_calls;
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                if (after_login.load() && login_works) {
+                    out_stdout = valid_media_json;
+                    return true;
+                }
+            } else if (after_login.load()) {
+                // Hold the three requests until all of them are blocked.
+                ++plain_waiting;
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (plain_waiting.load() < 3 && std::chrono::steady_clock::now() < until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            }
+            out_stderr = "ERROR: [youtube] r82: Sign in to confirm you're not a bot";
+            return false;
+        });
+        expect_auth_required(s->Next());
+        s->resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        browser_calls.store(0);
+        after_login.store(true);
+        std::array<ResolveResult, 3> results;
+        std::vector<std::thread> threads;
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            threads.emplace_back([&, i]() {
+                results[i] = s->resolver.Resolve("https://www.youtube.com/watch?v=r82_conc_" + std::to_string(i));
+            });
+        }
+        for (auto& t : threads) t.join();
+        for (const auto& r : results) {
+            TEST_CHECK(r.success == login_works);
+            if (!login_works) expect_auth_required(r);
+        }
+        TEST_CHECK(s->resolver.GetCookieDiscoveryCountForTesting() == 2);
+        TEST_CHECK(browser_calls.load() == (login_works ? 3 : 1)); // The two that waited reuse the working browser
+    }
+
+    TEST_PHASE("9. cookies_from_browser=off never looks at a browser");
+    {
+        auto s = make_scenario("case9", "off");
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        s->logged_in.insert("firefox:" + s->Firefox("a.default").string());
+        s->resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+        expect_auth_required(s->Next());
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        expect_auth_required(s->Next());
+        TEST_CHECK(s->TakeBrowserCalls().empty());
+        TEST_CHECK(s->resolver.GetCookieDiscoveryCountForTesting() == 0);
+        TEST_CHECK(count_logs(LogSeverity::Warning, "docs/youtube-cookies.md") == 1);
+        TEST_CHECK(count_logs(LogSeverity::Warning, "No server restart is needed") == 0);
+    }
+
+    TEST_PHASE("10. A cancelled early retry frees the others and leaves the change untested");
+    {
+        auto s = make_scenario("case10");
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        std::atomic<bool> after_login{false};
+        std::atomic<int> browser_calls{0};
+        s->resolver.SetYtDlpTestHook([&](
+            const std::vector<std::string>& args, std::string& out_stdout, std::string& out_stderr, int,
+            const std::atomic<bool>* cancel) -> bool {
+            if (after_login.load() &&
+                std::find(args.begin(), args.end(), "--cookies-from-browser") != args.end()) {
+                if (browser_calls.fetch_add(1) > 0) {
+                    out_stdout = valid_media_json;
+                    return true;
+                }
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (!(cancel && cancel->load()) && std::chrono::steady_clock::now() < until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                return false;
+            }
+            out_stderr = "ERROR: [youtube] r82: Sign in to confirm you're not a bot";
+            return false;
+        });
+        expect_auth_required(s->Next());
+        // Cancelling must not start the interval again either: the request that waited retries right away.
+        s->resolver.SetCookieEarlyRetryIntervalMsForTesting(300);
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        after_login.store(true);
+
+        std::atomic<bool> cancel_first{false};
+        std::atomic<bool> second_done{false};
+        ResolveResult first;
+        ResolveResult second;
+        std::thread t1([&]() { first = s->resolver.Resolve("https://www.youtube.com/watch?v=r82_cancel", &cancel_first); });
+        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (browser_calls.load() == 0 && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        TEST_CHECK(browser_calls.load() == 1);
+        std::thread t2([&]() {
+            second = s->resolver.Resolve("https://www.youtube.com/watch?v=r82_waits");
+            second_done.store(true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        TEST_CHECK(!second_done.load());
+        cancel_first.store(true);
+        until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!second_done.load() && std::chrono::steady_clock::now() < until) {
+            s->resolver.PollCancellations();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        t1.join();
+        t2.join();
+        TEST_CHECK(!first.success);
+        TEST_CHECK(second.success);
+        TEST_CHECK(browser_calls.load() == 2);
+    }
+
+    TEST_PHASE("11. A new cookies.txt still comes before the early retry");
+    {
+        auto s = make_scenario("case11");
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        expect_auth_required(s->Next());
+        s->TakeBrowserCalls();
+        s->resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+        s->logged_in.insert("firefox:" + s->Firefox("a.default").string());
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        { std::ofstream ofs(std::filesystem::path(s->cfg.base_dir) / "cookies.txt"); ofs << "# Netscape HTTP Cookie File\n"; }
+        TEST_CHECK(s->Next().success);
+        TEST_CHECK(s->TakeBrowserCalls().empty());
+        TEST_CHECK(s->resolver.GetCookieDiscoveryCountForTesting() == 1);
+        TEST_CHECK(count_logs(LogSeverity::Info, "Detected YouTube cookies file") == 1);
+    }
+
+    TEST_PHASE("12. A channel stopped by the failures plays again after the login, without a restart");
+    {
+        clear_logs();
+        const std::filesystem::path root = temp_root / "case12";
+        const std::filesystem::path appdata = root / "appdata";
+        const std::filesystem::path profile =
+            (appdata / "Mozilla" / "Firefox" / "Profiles" / "a.default").make_preferred();
+        std::filesystem::create_directories(root / "base", fec);
+        write_cookies(profile, "cookies.sqlite");
+        SetBrowserCookieSearchBaseDirsForTesting(true, {appdata.string(), std::string(), std::string()});
+
+        const std::string wav = BuildTestWavBytes(16000, 400);
+        asio::io_context io;
+        asio::ip::tcp::acceptor acceptor(io, asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+        const std::string media_url =
+            "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port()) + "/a.wav";
+        std::atomic<bool> stop_srv{false};
+        std::thread srv([&]() {
+            asio::error_code ec;
+            acceptor.non_blocking(true, ec);
+            while (!stop_srv.load()) {
+                asio::ip::tcp::socket sock(io);
+                acceptor.accept(sock, ec);
+                if (ec) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    continue;
+                }
+                sock.non_blocking(false, ec);
+                ConfigureTestSocketTimeouts(sock);
+                asio::streambuf sbuf;
+                asio::read_until(sock, sbuf, "\r\n\r\n", ec);
+                if (ec) continue;
+                std::istream is(&sbuf);
+                std::string method;
+                is >> method;
+                std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
+                                   std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n";
+                if (method != "HEAD") resp += wav;
+                asio::write(sock, asio::buffer(resp), ec);
+            }
+        });
+
+        MockPlatformHost host;
+        AudioEngine engine(host, make_cfg(root / "base"));
+        TEST_CHECK(engine.Initialize());
+        TEST_CHECK(engine.BinariesForTesting().WaitUntilSettled(std::chrono::seconds(2)));
+        std::atomic<bool> logged_in{false};
+        engine.ResolverForTesting().SetYtDlpTestHook([&](
+            const std::vector<std::string>& args, std::string& out_stdout, std::string& out_stderr, int,
+            const std::atomic<bool>*) -> bool {
+            if (logged_in.load() && std::find(args.begin(), args.end(), "--cookies-from-browser") != args.end()) {
+                out_stdout = "{\"id\":\"r82ch\",\"title\":\"Back On Air\",\"extractor_key\":\"Youtube\",\"duration\":1,"
+                             "\"url\":\"" + media_url + "\",\"acodec\":\"pcm_s16le\",\"ext\":\"wav\"}";
+                return true;
+            }
+            out_stderr = "ERROR: [youtube] r82: Sign in to confirm you're not a bot";
+            return false;
+        });
+        auto tick_until = [&](const std::function<bool()>& done) -> bool {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (std::chrono::steady_clock::now() < until) {
+                engine.Tick();
+                if (done()) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return false;
+        };
+        auto started = [&](ChannelId id) {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            return std::any_of(host.channel_track_starts.begin(), host.channel_track_starts.end(),
+                               [&](const MockChannelTrackStartEvent& e) { return e.channel_id == id; });
+        };
+
+        const ChannelId cid = engine.CreateChannel("R82", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        const ChannelId other = engine.CreateChannel("R82 B", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        const std::string first_video = "https://www.youtube.com/watch?v=R82CHAN0000";
+        TEST_CHECK(engine.PlayChannel(cid, first_video));
+        for (int i = 1; i < 5; ++i) {
+            TEST_CHECK(engine.QueueChannel(cid, "https://www.youtube.com/watch?v=R82CHAN000" + std::to_string(i)));
+        }
+        TEST_CHECK(tick_until([&]() {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            return !host.channel_errors.empty() &&
+                   host.channel_errors.back().error_code == static_cast<std::int32_t>(ErrorCode::InternalError);
+        }));
+        TEST_CHECK(engine.GetChannelState(cid) == StreamState::Stopped);
+        TEST_CHECK(engine.ResolverForTesting().GetCookieDiscoveryCountForTesting() == 1);
+
+        logged_in.store(true);
+        write_cookies(profile, "cookies.sqlite");
+        engine.ResolverForTesting().SetCookieEarlyRetryIntervalMsForTesting(0);
+        // The login alone does not wake the stopped channel; the same video plays as soon as it is asked for again.
+        for (int i = 0; i < 10; ++i) {
+            engine.Tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        TEST_CHECK(engine.GetChannelState(cid) == StreamState::Stopped);
+        TEST_CHECK(engine.PlayChannel(cid, first_video));
+        TEST_CHECK(tick_until([&]() { return started(cid); }));
+        TEST_CHECK(engine.PlayChannel(other, "https://www.youtube.com/watch?v=R82CHANNEW0"));
+        TEST_CHECK(tick_until([&]() { return started(other); }));
+        TEST_CHECK(engine.ResolverForTesting().GetCookieDiscoveryCountForTesting() == 2);
+
+        engine.Shutdown();
+        stop_srv.store(true);
+        srv.join();
+    }
+
+    TEST_PHASE("13. The age restriction warning also says that no restart is needed");
+    for (const char* mode : {"auto", "off"}) {
+        auto s = make_scenario(std::string("case13_") + mode, mode);
+        s->resolver.SetYtDlpTestHook([](
+            const std::vector<std::string>&, std::string&, std::string& out_stderr, int, const std::atomic<bool>*) -> bool {
+            out_stderr = "ERROR: [youtube] r82: Sign in to confirm your age.";
+            return false;
+        });
+        expect_auth_required(s->Next());
+        TEST_CHECK(count_logs(LogSeverity::Warning, "age verification") == 1);
+        TEST_CHECK(count_logs(LogSeverity::Warning, "No server restart is needed") == (std::string(mode) == "auto" ? 1 : 0));
+    }
+
+    SetBrowserCookieSearchBaseDirsForTesting(false);
+    std::filesystem::remove_all(temp_root, fec);
+    std::cout << "[PASS] TestRound82BrowserLoginWithoutRestart\n";
+}
+
+void TestRound83ChannelResumesAfterLogin() {
+    // A playlist channel stopped because YouTube asks for a login keeps its place: it tries again when a player joins
+    // it or after a restart. A channel stopped by broken links stays stopped.
+    struct PolicyGuard {
+        ~PolicyGuard() { HttpClient::SetSecurityPolicy({}); }
+    } policy_guard;
+    const std::filesystem::path temp_root = std::filesystem::temp_directory_path() / "sampaudiostream_r83_tests";
+    std::error_code fec;
+    std::filesystem::remove_all(temp_root, fec);
+    const std::filesystem::path bin_dir = temp_root / "bin";
+    std::filesystem::create_directories(bin_dir, fec);
+#ifdef _WIN32
+    const std::filesystem::path fake_ext = bin_dir / "yt-dlp.exe";
+#else
+    const std::filesystem::path fake_ext = bin_dir / "yt-dlp";
+#endif
+    { std::ofstream f(fake_ext, std::ios::binary); f << std::string(128 * 1024, 'y'); }
+#ifndef _WIN32
+    std::filesystem::permissions(fake_ext, std::filesystem::perms::owner_exec, std::filesystem::perm_options::add, fec);
+#endif
+    HttpClient::SetSecurityPolicy(HttpSecurityPolicy{true, "127.0.0.1", "127.0.0.1", 0});
+
+    const std::string wav = BuildTestWavBytes(16000, 2000);
+    asio::io_context io;
+    asio::ip::tcp::acceptor acceptor(io, asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+    const std::string media_url = "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port()) + "/a.wav";
+    struct MediaServer {
+        std::atomic<bool> stop{false};
+        std::thread worker;
+        ~MediaServer() {
+            stop.store(true);
+            if (worker.joinable()) worker.join();
+        }
+    } media;
+    media.worker = std::thread([&]() {
+        asio::error_code ec;
+        acceptor.non_blocking(true, ec);
+        while (!media.stop.load()) {
+            asio::ip::tcp::socket sock(io);
+            acceptor.accept(sock, ec);
+            if (ec) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            sock.non_blocking(false, ec);
+            ConfigureTestSocketTimeouts(sock);
+            asio::streambuf sbuf;
+            asio::read_until(sock, sbuf, "\r\n\r\n", ec);
+            if (ec) continue;
+            std::istream is(&sbuf);
+            std::string method;
+            is >> method;
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
+                               std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n";
+            if (method != "HEAD") resp += wav;
+            asio::write(sock, asio::buffer(resp), ec);
+        }
+    });
+
+    // Videos named "R83DEAD..." are always broken, "R83ADULT..." need an age-verified account; the others need the login.
+    std::atomic<bool> logged_in{false};
+    struct Server {
+        MockPlatformHost host;
+        AudioEngine engine;
+        std::mutex mtx;
+        std::vector<std::string> asked;
+
+        Server(const PluginConfig& cfg, std::atomic<bool>& logged_in, const std::string& media_url) : engine(host, cfg) {
+            host.players.push_back(PlayerSnapshot{});
+            host.players.back().id = 7;
+            engine.SetAuthResumeIntervalMsForTesting(0);
+            engine.ResolverForTesting().SetYtDlpTestHook([this, &logged_in, media_url](
+                const std::vector<std::string>& args, std::string& out_stdout, std::string& out_stderr, int,
+                const std::atomic<bool>*) -> bool {
+                const std::string url = args.empty() ? std::string() : args.back();
+                const std::string id = url.substr(url.size() - std::min<std::size_t>(url.size(), 11));
+                { std::lock_guard<std::mutex> lk(mtx); asked.push_back(id); }
+                if (id.rfind("R83DEAD", 0) == 0) {
+                    out_stderr = "ERROR: [youtube] r83: Video unavailable";
+                    return false;
+                }
+                if (id.rfind("R83ADULT", 0) == 0) {
+                    out_stderr = "ERROR: [youtube] r83: Sign in to confirm your age. This video may be inappropriate for some users.";
+                    return false;
+                }
+                if (!logged_in.load()) {
+                    out_stderr = "ERROR: [youtube] r83: Sign in to confirm you're not a bot";
+                    return false;
+                }
+                out_stdout = "{\"id\":\"" + id + "\",\"title\":\"" + id + "\",\"extractor_key\":\"Youtube\",\"duration\":2,"
+                             "\"url\":\"" + media_url + "\",\"acodec\":\"pcm_s16le\",\"ext\":\"wav\"}";
+                return true;
+            });
+            TEST_CHECK(engine.Initialize());
+            TEST_CHECK(engine.BinariesForTesting().WaitUntilSettled(std::chrono::seconds(2)));
+        }
+        ~Server() { engine.Shutdown(); }
+        bool TickUntil(const std::function<bool()>& done) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (std::chrono::steady_clock::now() < until) {
+                engine.Tick();
+                if (done()) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return false;
+        }
+        std::size_t Errors(ChannelId id) {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            return static_cast<std::size_t>(std::count_if(
+                host.channel_errors.begin(), host.channel_errors.end(),
+                [&](const MockChannelErrorEvent& e) { return e.channel_id == id; }));
+        }
+        std::string FirstStarted(ChannelId id) {
+            std::lock_guard<std::mutex> lk(host.mtx);
+            for (const auto& e : host.channel_track_starts) if (e.channel_id == id) return e.title;
+            return {};
+        }
+        ChannelId Create(const std::string& name, const std::vector<std::string>& ids, ChannelLoopMode loop) {
+            const ChannelId cid = engine.CreateChannel(name, INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, true);
+            TEST_CHECK(cid != INVALID_CHANNEL_ID);
+            TEST_CHECK(engine.SetChannelPlaylistMode(cid, true));
+            TEST_CHECK(engine.SetChannelLoopMode(cid, loop));
+            TEST_CHECK(engine.SetChannelIdleSuspend(cid, true, 30));
+            for (const auto& id : ids) TEST_CHECK(engine.QueueChannel(cid, "https://www.youtube.com/watch?v=" + id));
+            TEST_CHECK(engine.StopChannel(cid)); // Queueing the first track started it
+            return cid;
+        }
+        // Starts `index` and waits for the stop: `errors` callbacks (the fifth failure sends one more).
+        void PlayUntilStopped(ChannelId cid, int index, std::size_t errors) {
+            const std::size_t before = Errors(cid);
+            TEST_CHECK(engine.PlayChannelQueueItem(cid, index));
+            TEST_CHECK(TickUntil([&]() { return Errors(cid) >= before + errors; }));
+            TEST_CHECK(!IsActive(cid));
+            std::lock_guard<std::mutex> lk(mtx);
+            asked.clear();
+        }
+        bool IsActive(ChannelId cid) {
+            const StreamState st = engine.GetChannelState(cid);
+            return st == StreamState::Resolving || st == StreamState::Buffering || st == StreamState::Playing;
+        }
+        bool StaysStopped(ChannelId cid) {
+            for (int i = 0; i < 8; ++i) {
+                engine.Tick();
+                if (IsActive(cid)) return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return true;
+        }
+    };
+    auto make_server = [&](const std::string& name) {
+        PluginConfig cfg;
+        cfg.bind_ip = "127.0.0.1";
+        cfg.public_ip = "127.0.0.1";
+        cfg.http_port = "0";
+        cfg.base_dir = (temp_root / name).string();
+        cfg.bin_dir = bin_dir.string();
+        cfg.auto_download_extractor = false;
+        cfg.auto_update_extractor = false;
+        cfg.enable_js_runtime = false;
+        cfg.allow_private_network_urls = true;
+        cfg.cookies_from_browser = "off";
+        return std::make_unique<Server>(cfg, logged_in, media_url);
+    };
+    const std::vector<std::string> list = {"R83VIDEO000", "R83VIDEO001", "R83VIDEO002"};
+
+    TEST_PHASE("1. Joining retries the saved track, at most once per interval");
+    {
+        logged_in.store(false);
+        auto s = make_server("case1");
+        const ChannelId cid = s->Create("R83", list, ChannelLoopMode::Queue);
+        s->PlayUntilStopped(cid, 1, 6);
+        // Scripts see a stopped channel exactly as before.
+        TEST_CHECK(s->engine.GetChannelState(cid) == StreamState::Stopped);
+        TEST_CHECK(s->engine.GetChannelQueuePos(cid) == -1);
+        TEST_CHECK(s->StaysStopped(cid));
+
+        // Still blocked: one more round of failures, and the interval then holds the next join back.
+        s->engine.SetAuthResumeIntervalMsForTesting(60000);
+        std::size_t before = s->Errors(cid);
+        TEST_CHECK(s->engine.JoinChannel(7, cid, ""));
+        TEST_CHECK(s->TickUntil([&]() { return s->Errors(cid) >= before + 6; }));
+        { std::lock_guard<std::mutex> lk(s->mtx); TEST_CHECK(!s->asked.empty() && s->asked.front() == "R83VIDEO001"); }
+        TEST_CHECK(s->StaysStopped(cid));
+        logged_in.store(true);
+        TEST_CHECK(s->engine.LeaveChannel(7));
+        TEST_CHECK(s->engine.JoinChannel(7, cid, ""));
+        TEST_CHECK(s->StaysStopped(cid));
+        TEST_CHECK(s->Errors(cid) == before + 6);
+    }
+    {
+        logged_in.store(false);
+        auto s = make_server("case1b");
+        const ChannelId cid = s->Create("R83", list, ChannelLoopMode::Queue);
+        s->engine.SetAuthResumeIntervalMsForTesting(250);
+        s->PlayUntilStopped(cid, 1, 6);
+        logged_in.store(true);
+        // A join before the interval ends is remembered while the player stays.
+        TEST_CHECK(s->engine.JoinChannel(7, cid, ""));
+        s->engine.Tick();
+        TEST_CHECK(!s->IsActive(cid));
+        TEST_CHECK(s->TickUntil([&]() { return !s->FirstStarted(cid).empty(); }));
+        TEST_CHECK(s->FirstStarted(cid) == "R83VIDEO001");
+        TEST_CHECK(s->engine.GetChannelQueuePos(cid) == 1);
+    }
+
+    TEST_PHASE("2. A join that ended before the interval does not start the channel");
+    {
+        logged_in.store(false);
+        auto s = make_server("case2");
+        const ChannelId cid = s->Create("R83", list, ChannelLoopMode::Queue);
+        TEST_CHECK(s->engine.SetChannelIdleSuspend(cid, false, 0));
+        s->engine.SetAuthResumeIntervalMsForTesting(60);
+        s->PlayUntilStopped(cid, 1, 6);
+        const std::size_t before = s->Errors(cid);
+        TEST_CHECK(s->engine.JoinChannel(7, cid, ""));
+        TEST_CHECK(s->engine.LeaveChannel(7));
+        s->engine.Tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        TEST_CHECK(s->StaysStopped(cid));
+        TEST_CHECK(s->Errors(cid) == before);
+    }
+
+    TEST_PHASE("3. After a restart the channel resumes by itself at the saved track");
+    {
+        logged_in.store(false);
+        ChannelId suspended = INVALID_CHANNEL_ID;
+        ChannelId always_on = INVALID_CHANNEL_ID;
+        ChannelId broken = INVALID_CHANNEL_ID;
+        {
+            auto s = make_server("case3");
+            suspended = s->Create("R83 A", list, ChannelLoopMode::Queue);
+            always_on = s->Create("R83 B", list, ChannelLoopMode::Queue);
+            TEST_CHECK(s->engine.SetChannelIdleSuspend(always_on, false, 0));
+            broken = s->Create("R83 C", {"R83DEAD0000", "R83DEAD0001"}, ChannelLoopMode::Queue);
+            s->PlayUntilStopped(suspended, 1, 6);
+            s->PlayUntilStopped(always_on, 2, 6);
+            s->PlayUntilStopped(broken, 0, 6);
+        }
+        logged_in.store(true);
+        auto s = make_server("case3");
+        TEST_CHECK(s->TickUntil([&]() { return !s->FirstStarted(always_on).empty(); }));
+        TEST_CHECK(s->FirstStarted(always_on) == "R83VIDEO002");
+        TEST_CHECK(!s->IsActive(suspended));
+        TEST_CHECK(s->engine.JoinChannel(7, suspended, ""));
+        TEST_CHECK(s->TickUntil([&]() { return !s->FirstStarted(suspended).empty(); }));
+        TEST_CHECK(s->FirstStarted(suspended) == "R83VIDEO001");
+        TEST_CHECK(s->engine.GetChannelQueuePos(suspended) == 1);
+        // Broken links: stopped for good, as before.
+        TEST_CHECK(s->engine.JoinChannel(7, broken, ""));
+        TEST_CHECK(s->StaysStopped(broken));
+    }
+
+    TEST_PHASE("4. Broken links do not count as a missing login, unless they are the minority");
+    {
+        logged_in.store(false);
+        auto s = make_server("case4");
+        const ChannelId dead = s->Create("R83 D", {"R83DEAD0000", "R83DEAD0001", "R83DEAD0002", "R83VIDEO000", "R83VIDEO001"},
+                                         ChannelLoopMode::Off);
+        s->PlayUntilStopped(dead, 0, 6);
+        const ChannelId mixed = s->Create("R83 M", {"R83DEAD0000", "R83VIDEO000", "R83DEAD0001", "R83VIDEO001", "R83VIDEO002"},
+                                          ChannelLoopMode::Off);
+        s->PlayUntilStopped(mixed, 0, 6);
+        logged_in.store(true);
+        TEST_CHECK(s->engine.JoinChannel(7, dead, ""));
+        TEST_CHECK(s->StaysStopped(dead));
+        TEST_CHECK(s->engine.JoinChannel(7, mixed, ""));
+        TEST_CHECK(s->TickUntil([&]() { return !s->FirstStarted(mixed).empty(); }));
+        TEST_CHECK(s->FirstStarted(mixed) == "R83VIDEO000");
+    }
+
+    TEST_PHASE("5. A short playlist that ends before five failures is kept too");
+    {
+        logged_in.store(false);
+        auto s = make_server("case5");
+        const ChannelId cid = s->Create("R83 S", {"R83VIDEO000", "R83VIDEO001"}, ChannelLoopMode::Off);
+        s->PlayUntilStopped(cid, 0, 2);
+        logged_in.store(true);
+        TEST_CHECK(s->engine.JoinChannel(7, cid, ""));
+        TEST_CHECK(s->TickUntil([&]() { return !s->FirstStarted(cid).empty(); }));
+        TEST_CHECK(s->FirstStarted(cid) == "R83VIDEO000");
+    }
+
+    TEST_PHASE("6. The saved track follows playlist changes made while the channel is stopped");
+    {
+        logged_in.store(false);
+        auto s = make_server("case6");
+        const ChannelId moved = s->Create("R83 E", list, ChannelLoopMode::Queue);
+        const ChannelId removed = s->Create("R83 F", list, ChannelLoopMode::Queue);
+        s->PlayUntilStopped(moved, 1, 6);
+        s->PlayUntilStopped(removed, 1, 6);
+        TEST_CHECK(s->engine.RemoveChannelQueueItem(moved, 0));
+        TEST_CHECK(s->engine.RemoveChannelQueueItem(removed, 1));
+        logged_in.store(true);
+        TEST_CHECK(s->engine.JoinChannel(7, moved, ""));
+        TEST_CHECK(s->TickUntil([&]() { return !s->FirstStarted(moved).empty(); }));
+        TEST_CHECK(s->FirstStarted(moved) == "R83VIDEO001");
+        TEST_CHECK(s->engine.GetChannelQueuePos(moved) == 0);
+        TEST_CHECK(s->engine.JoinChannel(7, removed, ""));
+        TEST_CHECK(s->TickUntil([&]() { return !s->FirstStarted(removed).empty(); }));
+        TEST_CHECK(s->FirstStarted(removed) == "R83VIDEO002");
+    }
+
+    TEST_PHASE("7. Stop, clear and leaving playlist mode discard the saved track");
+    {
+        logged_in.store(false);
+        auto s = make_server("case7");
+        const ChannelId stopped = s->Create("R83 G", list, ChannelLoopMode::Queue);
+        const ChannelId cleared = s->Create("R83 H", list, ChannelLoopMode::Queue);
+        const ChannelId no_list = s->Create("R83 I", list, ChannelLoopMode::Queue);
+        for (ChannelId cid : {stopped, cleared, no_list}) s->PlayUntilStopped(cid, 1, 6);
+        TEST_CHECK(s->engine.StopChannel(stopped));
+        TEST_CHECK(s->engine.ClearChannelQueue(cleared));
+        TEST_CHECK(s->engine.SetChannelPlaylistMode(no_list, false));
+        logged_in.store(true);
+        for (ChannelId cid : {stopped, cleared, no_list}) {
+            TEST_CHECK(s->engine.JoinChannel(7, cid, ""));
+            TEST_CHECK(s->StaysStopped(cid));
+        }
+    }
+
+    TEST_PHASE("8. Age restricted videos are not a missing login: the channel stays stopped");
+    {
+        logged_in.store(true);
+        auto s = make_server("case7");
+        const ChannelId last = s->Create("R83 A", {"R83VIDEO000", "R83ADULT000"}, ChannelLoopMode::Off);
+        s->PlayUntilStopped(last, 1, 1);
+        const ChannelId adult = s->Create("R83 AA", {"R83ADULT000", "R83ADULT001", "R83ADULT002", "R83ADULT003",
+                                                     "R83ADULT004"}, ChannelLoopMode::Queue);
+        s->PlayUntilStopped(adult, 0, 6);
+        TEST_CHECK(s->engine.JoinChannel(7, last, ""));
+        TEST_CHECK(s->StaysStopped(last));
+        TEST_CHECK(s->engine.JoinChannel(7, adult, ""));
+        TEST_CHECK(s->StaysStopped(adult));
+        std::lock_guard<std::mutex> lk(s->mtx);
+        TEST_CHECK(s->asked.empty());
+    }
+
+    std::filesystem::remove_all(temp_root, fec);
+    std::cout << "[PASS] TestRound83ChannelResumesAfterLogin\n";
+}
+
+// Firefox profiles for the login tests: real SQLite databases, built here and never taken from a browser.
+std::string TestPathToUtf8(const std::filesystem::path& p) {
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+std::filesystem::path TestUtf8ToPath(const std::string& s) {
+    return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+std::string TestReadFile(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+// An open connection in WAL mode without automatic checkpoints behaves like a running Firefox.
+class FakeFirefox {
+public:
+    explicit FakeFirefox(const std::filesystem::path& dir) : dir_(dir) {
+        std::filesystem::create_directories(dir);
+        TEST_CHECK(sqlite3_open_v2(TestPathToUtf8(dir / "cookies.sqlite").c_str(), &db_,
+                                   SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) == SQLITE_OK);
+        Exec("PRAGMA journal_mode=WAL");
+        Exec("PRAGMA synchronous=OFF");
+        Exec("PRAGMA wal_autocheckpoint=0");
+        Exec("CREATE TABLE moz_cookies(id INTEGER PRIMARY KEY, host TEXT, name TEXT UNIQUE, value TEXT)");
+        Set("base", "1");
+        Exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    }
+    ~FakeFirefox() { Close(); }
+    FakeFirefox(const FakeFirefox&) = delete;
+    FakeFirefox& operator=(const FakeFirefox&) = delete;
+
+    void Exec(const std::string& sql) {
+        const int rc = sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, nullptr);
+        if (rc != SQLITE_OK) std::cerr << "[FAIL] SQLite: " << sqlite3_errmsg(db_) << " in " << sql.substr(0, 40) << "\n";
+        TEST_CHECK(rc == SQLITE_OK);
+    }
+    void Set(const std::string& name, const std::string& value) {
+        Exec("INSERT OR REPLACE INTO moz_cookies(host, name, value) VALUES('.youtube.com','" + name + "','" + value + "')");
+    }
+    void Login() { Set("LOGIN", "ok"); }
+    void Logout() { Set("LOGIN", "expired"); }
+    // Closing moves the log to the database, unless the browser was killed (keep_log).
+    void Close(bool keep_log = false) {
+        if (!db_) return;
+        if (keep_log) sqlite3_db_config(db_, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
+        TEST_CHECK(sqlite3_close(db_) == SQLITE_OK);
+        db_ = nullptr;
+    }
+    const std::filesystem::path& Dir() const { return dir_; }
+    std::filesystem::path Db() const { return dir_ / "cookies.sqlite"; }
+    std::filesystem::path Wal() const { return dir_ / "cookies.sqlite-wal"; }
+
+private:
+    std::filesystem::path dir_;
+    sqlite3* db_{nullptr};
+};
+
+// Reads the cookies the way yt-dlp does: from a copy of cookies.sqlite alone, without its log.
+std::string QueryLikeYtDlp(
+    const std::filesystem::path& profile_dir,
+    const std::string& sql,
+    bool* out_quick_check = nullptr) {
+    static std::atomic<int> seq{0};
+    const std::filesystem::path copy =
+        std::filesystem::temp_directory_path() / ("sampaudiostream_cookie_read_" + std::to_string(seq.fetch_add(1)) + ".sqlite");
+    std::error_code ec;
+    std::filesystem::copy_file(profile_dir / "cookies.sqlite", copy, std::filesystem::copy_options::overwrite_existing, ec);
+    std::string value;
+    sqlite3* db = nullptr;
+    if (!ec && sqlite3_open_v2(TestPathToUtf8(copy).c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK) {
+        const auto first = [&](const std::string& query) {
+            std::string out;
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_prepare_v2(db, query.c_str(), -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+                if (const unsigned char* text = sqlite3_column_text(st, 0)) out = reinterpret_cast<const char*>(text);
+            }
+            sqlite3_finalize(st);
+            return out;
+        };
+        value = first(sql);
+        if (out_quick_check) *out_quick_check = first("PRAGMA quick_check") == "ok";
+    }
+    sqlite3_close(db);
+    for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        std::filesystem::path file = copy;
+        file += suffix;
+        std::filesystem::remove(file, ec);
+    }
+    return value;
+}
+
+std::string ReadCookieLikeYtDlp(
+    const std::filesystem::path& profile_dir,
+    const std::string& name,
+    bool* out_quick_check = nullptr) {
+    return QueryLikeYtDlp(profile_dir, "SELECT value FROM moz_cookies WHERE name='" + name + "'", out_quick_check);
+}
+
+// Temporary folders, fake yt-dlp binary and log capture shared by the login tests.
+struct LoginTestRoot {
+    std::filesystem::path root;
+    std::filesystem::path bin_dir;
+    std::mutex log_mtx;
+    std::vector<std::string> logs;
+    bool prev_debug{Logger::Instance().IsDebugEnabled()};
+
+    explicit LoginTestRoot(const std::string& name) : root(std::filesystem::temp_directory_path() / name) {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+        bin_dir = root / "bin";
+        std::filesystem::create_directories(bin_dir);
+#ifdef _WIN32
+        const std::filesystem::path fake = bin_dir / "yt-dlp.exe";
+#else
+        const std::filesystem::path fake = bin_dir / "yt-dlp";
+#endif
+        { std::ofstream f(fake, std::ios::binary); f << std::string(128 * 1024, 'y'); }
+#ifndef _WIN32
+        std::filesystem::permissions(fake, std::filesystem::perms::owner_exec, std::filesystem::perm_options::add, ec);
+#endif
+        HttpClient::SetSecurityPolicy(HttpSecurityPolicy{true, "127.0.0.1", "127.0.0.1", 0});
+        Logger::Instance().SetDebugEnabled(true);
+        Logger::Instance().SetSink([this](LogSeverity, const std::string& msg) {
+            std::lock_guard<std::mutex> lk(log_mtx);
+            logs.push_back(msg);
+        });
+    }
+    ~LoginTestRoot() {
+        SetBrowserCookieSearchBaseDirsForTesting(false);
+        HttpClient::SetSecurityPolicy({});
+        Logger::Instance().Flush();
+        Logger::Instance().SetDebugEnabled(prev_debug);
+        Logger::Instance().SetSink(nullptr);
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
+    int CountLogs(const std::string& needle) {
+        Logger::Instance().Flush();
+        std::lock_guard<std::mutex> lk(log_mtx);
+        return static_cast<int>(std::count_if(logs.begin(), logs.end(), [&](const std::string& l) {
+            return l.find(needle) != std::string::npos;
+        }));
+    }
+    PluginConfig Config(const std::filesystem::path& base, const std::string& browsers = "auto",
+                        const std::filesystem::path& cookies_file = {}) const {
+        PluginConfig cfg;
+        cfg.bind_ip = "127.0.0.1";
+        cfg.public_ip = "127.0.0.1";
+        cfg.http_port = "0";
+        cfg.base_dir = base.string();
+        cfg.bin_dir = bin_dir.string();
+        cfg.auto_download_extractor = false;
+        cfg.auto_update_extractor = false;
+        cfg.enable_js_runtime = false;
+        cfg.allow_private_network_urls = true;
+        cfg.cookies_from_browser = browsers;
+        cfg.cookies_file = cookies_file.string();
+        return cfg;
+    }
+};
+
+// Answers like yt-dlp on a blocked IP: a video only plays with a working login in the cookies it was given.
+// Videos named "age..." are age restricted, "down..." are unavailable and "open..." play without a login.
+// Some have an error of their own that only shows with a login: "gone...", "private...", "mature..." and "adult...",
+// which plays with an age-verified account.
+struct FakeYtDlp {
+    std::mutex mtx;
+    std::vector<std::string> profiles;
+    std::atomic<int> plain_calls{0};
+    std::function<void(const std::filesystem::path&)> on_browser_call;
+    std::string browser_error; // When set, every call with a browser fails with it
+    std::string media_url{"http://127.0.0.1:18080/media.webm"};
+
+    void Attach(StreamResolver& resolver) {
+        resolver.SetYtDlpTestHook([this](const std::vector<std::string>& args, std::string& out, std::string& err, int,
+                                         const std::atomic<bool>* cancel) { return Run(args, out, err, cancel); });
+    }
+    bool Run(const std::vector<std::string>& args, std::string& out, std::string& err, const std::atomic<bool>* cancel) {
+        const auto value_of = [&](const char* option) {
+            const auto it = std::find(args.begin(), args.end(), option);
+            return it != args.end() && it + 1 != args.end() ? *(it + 1) : std::string();
+        };
+        const std::string spec = value_of("--cookies-from-browser");
+        const std::string file = value_of("--cookies");
+        const std::string url = args.empty() ? std::string() : args.back();
+        bool login = !file.empty() && TestReadFile(file).find("LOGIN ok") != std::string::npos;
+        bool verified = false;
+        if (!spec.empty()) {
+            const std::string path = spec.substr(spec.find(':') + 1);
+            { std::lock_guard<std::mutex> lk(mtx); profiles.push_back(path); }
+            if (on_browser_call) on_browser_call(TestUtf8ToPath(path));
+            login = spec.rfind("firefox:", 0) == 0 && ReadCookieLikeYtDlp(TestUtf8ToPath(path), "LOGIN") == "ok";
+            verified = login && ReadCookieLikeYtDlp(TestUtf8ToPath(path), "ADULT") == "ok";
+        } else if (file.empty()) {
+            plain_calls.fetch_add(1);
+        }
+        if (cancel && cancel->load()) return false;
+        if (!spec.empty() && !browser_error.empty()) {
+            err = browser_error;
+            return false;
+        }
+        const auto is = [&](const char* kind) { return url.find(std::string("v=") + kind) != std::string::npos; };
+        if (is("down")) {
+            err = "ERROR: [youtube] r84: Video unavailable";
+            return false;
+        }
+        if (is("age")) {
+            err = "ERROR: [youtube] r84: Sign in to confirm your age.";
+            return false;
+        }
+        if (!login && !is("open")) {
+            err = "ERROR: [youtube] r84: Sign in to confirm you're not a bot";
+            return false;
+        }
+        const char* video_error = is("gone") ? "Video unavailable. This video has been removed by the uploader"
+            : is("private") ? "Private video. Sign in if you've been granted access to this video"
+            : is("mature") ? "This video may be inappropriate for some users."
+            : is("adult") && !verified ? "Sign in to confirm your age. This video may be inappropriate for some users."
+            : nullptr;
+        if (video_error) {
+            err = std::string("ERROR: [youtube] r87: ") + video_error;
+            return false;
+        }
+        out = "{\"id\":\"r84vid\",\"title\":\"Track\",\"format_id\":\"251\",\"available_at\":1,"
+              "\"url\":\"" + media_url + "\",\"acodec\":\"opus\",\"ext\":\"webm\"}";
+        return true;
+    }
+    std::vector<std::string> TakeProfiles() {
+        std::lock_guard<std::mutex> lk(mtx);
+        return std::exchange(profiles, {});
+    }
+};
+
+// One resolver with its own folders and fake browsers. Early retries are not limited to one per minute.
+struct LoginTestResolver {
+    std::filesystem::path base;
+    std::filesystem::path appdata;
+    PluginConfig cfg;
+    ThreadPool pool{1};
+    BinaryManager bm;
+    MetadataCache cache{32, 300};
+    StreamResolver resolver;
+    FakeYtDlp ytdlp;
+    std::atomic<int> url_seq{0};
+
+    LoginTestResolver(LoginTestRoot& env, const std::filesystem::path& name, const std::string& browsers = "auto",
+                      const std::filesystem::path& cookies_file = {})
+        : base(env.root / name / "base"), appdata(env.root / name / "appdata"),
+          cfg(env.Config(base, browsers, cookies_file)), bm(cfg), resolver(cfg, bm, cache) {
+        std::filesystem::create_directories(base);
+        std::filesystem::create_directories(appdata);
+        SetBrowserCookieSearchBaseDirsForTesting(true, {TestPathToUtf8(appdata), TestPathToUtf8(appdata), std::string()});
+        bm.InitializeAsync(pool);
+        TEST_CHECK(bm.WaitUntilSettled(std::chrono::seconds(2)));
+        ytdlp.Attach(resolver);
+        resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+    }
+    std::filesystem::path Profile(const std::filesystem::path& name) const {
+        return (appdata / "Mozilla" / "Firefox" / "Profiles" / name).make_preferred();
+    }
+    ResolveResult Next(const std::string& kind = "video", const std::atomic<bool>* cancel = nullptr) {
+        return resolver.Resolve("https://www.youtube.com/watch?v=" + kind + std::to_string(url_seq.fetch_add(1)), cancel);
+    }
+    bool Blocked() {
+        const ResolveResult r = Next();
+        return !r.success && r.error == ErrorCode::AuthRequired;
+    }
+    void WriteCookiesTxt(bool working) {
+        static std::atomic<int> step{0};
+        const std::filesystem::path p = base / "cookies.txt";
+        { std::ofstream f(p, std::ios::trunc); f << "# Netscape HTTP Cookie File\n" << (working ? "LOGIN ok\n" : "LOGIN no\n"); }
+        std::filesystem::last_write_time(
+            p, std::filesystem::file_time_type::clock::now() - std::chrono::hours(1) + std::chrono::seconds(step.fetch_add(1)));
+    }
+    std::vector<std::string> TempEntries() const {
+        std::vector<std::string> names;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(base / "tmp", ec)) {
+            names.push_back(TestPathToUtf8(e.path().filename()));
+        }
+        std::sort(names.begin(), names.end());
+        return names;
+    }
+    // Login changes as "down" or "up:<source>".
+    std::vector<std::string> Changes() {
+        std::vector<std::string> out;
+        for (const auto& c : resolver.TakeLoginChanges()) out.push_back((c.working ? "up:" : "down") + c.source);
+        return out;
+    }
+};
+
+void TestRound84CompleteFirefoxLogin() {
+    // Firefox keeps new cookies in cookies.sqlite-wal, which yt-dlp does not read: the plugin hands it a complete copy.
+    LoginTestRoot env("sampaudiostream_r84_tests");
+
+    TEST_PHASE("1/2/10. A login that is only in the log works with Firefox open, and the profile is not touched");
+    {
+        LoginTestResolver s(env, "case1");
+        FakeFirefox ff(s.Profile("a.default"));
+        ff.Login();
+        TEST_CHECK(ReadCookieLikeYtDlp(ff.Dir(), "LOGIN").empty());
+        const auto profile_files = [&]() {
+            std::map<std::string, std::string> files;
+            for (const auto& e : std::filesystem::directory_iterator(ff.Dir())) {
+                const std::string name = TestPathToUtf8(e.path().filename());
+                // The open connection locks part of the index file on Windows, so only its size is compared.
+                files[name] = name == "cookies.sqlite-shm" ? std::to_string(std::filesystem::file_size(e.path()))
+                                                           : TestReadFile(e.path());
+            }
+            return files;
+        };
+        const auto before = profile_files();
+        TEST_CHECK(before.size() == 3 && !before.at("cookies.sqlite-wal").empty());
+        s.ytdlp.on_browser_call = [&](const std::filesystem::path& dir) {
+            TEST_CHECK(dir.is_absolute());
+            TEST_CHECK(TestPathToUtf8(dir.filename()).rfind("browser-", 0) == 0);
+            bool ok = false;
+            TEST_CHECK(ReadCookieLikeYtDlp(dir, "LOGIN", &ok) == "ok");
+            TEST_CHECK(ok);
+            TEST_CHECK(!std::filesystem::exists(dir / "cookies.sqlite-wal"));
+#ifndef _WIN32
+            const auto mode = [](const std::filesystem::path& p) {
+                return static_cast<unsigned>(std::filesystem::status(p).permissions() & std::filesystem::perms::mask);
+            };
+            TEST_CHECK(mode(dir) == 0700);
+            for (const auto& e : std::filesystem::directory_iterator(dir)) TEST_CHECK(mode(e.path()) == 0600);
+#endif
+        };
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(s.Next().success); // Pinned: every call gets a copy of its own
+        const auto seen = s.ytdlp.TakeProfiles();
+        TEST_CHECK(seen.size() == 2 && seen[0] != seen[1]);
+        TEST_CHECK(profile_files() == before);
+        TEST_CHECK(s.TempEntries().empty());
+        TEST_CHECK(env.CountLogs("using cookies from Firefox (profile: a.default)") == 1);
+    }
+
+    TEST_PHASE("3. Without a log, or with an empty one, the profile itself is used");
+    {
+        LoginTestResolver s(env, "case3");
+        FakeFirefox ff(s.Profile("a.default"));
+        ff.Login();
+        ff.Close();
+        TEST_CHECK(!std::filesystem::exists(ff.Wal()));
+        TEST_CHECK(s.Next().success);
+        { std::ofstream f(ff.Wal(), std::ios::binary); }
+        TEST_CHECK(std::filesystem::exists(ff.Wal()));
+        TEST_CHECK(s.Next().success);
+        const std::string profile = TestPathToUtf8(ff.Dir());
+        TEST_CHECK((s.ytdlp.TakeProfiles() == std::vector<std::string>{profile, profile}));
+        TEST_CHECK(!std::filesystem::exists(s.base / "tmp"));
+    }
+
+    TEST_PHASE("4. When the copy cannot be made the request goes on with the profile itself");
+    for (const std::string broken : {"log", "database", "folder"}) {
+        LoginTestResolver s(env, "case4_" + broken);
+        FakeFirefox ff(s.Profile("a.default"));
+        ff.Login();
+        ff.Exec("PRAGMA wal_checkpoint(PASSIVE)");
+        ff.Close(true);
+        TEST_CHECK(std::filesystem::file_size(ff.Wal()) > 0);
+        if (broken == "log") {
+            std::ofstream f(ff.Wal(), std::ios::binary | std::ios::trunc);
+            f << std::string(40000, 'x');
+        } else if (broken == "database") {
+            std::ofstream f(ff.Db(), std::ios::binary | std::ios::trunc);
+            f << std::string(40000, 'x');
+        } else {
+            std::ofstream f(s.base / "tmp", std::ios::binary);
+            f << "not a folder";
+        }
+        const int logged = env.CountLogs("using the profile directly");
+        TEST_CHECK(s.Next().success == (broken != "database"));
+        TEST_CHECK(s.ytdlp.TakeProfiles() == std::vector<std::string>{TestPathToUtf8(ff.Dir())});
+        TEST_CHECK(env.CountLogs("using the profile directly") == logged + 1);
+        TEST_CHECK(s.TempEntries().empty());
+    }
+
+    TEST_PHASE("5. A copy made while Firefox writes is never a mix of two moments");
+    {
+        // Every transaction writes the same number to a pair of cookies (a3 and b3, for example). The "a" cookies
+        // share one page of the database and each "b" cookie has its own, so mixing two moments splits a pair.
+        constexpr int kPairs = 8;
+        FakeFirefox ff(env.root / "case5" / "profile");
+        const std::string pad(3000, 'p');
+        ff.Exec("BEGIN");
+        for (int i = 0; i < kPairs; ++i) ff.Set("a" + std::to_string(i), "0");
+        for (int i = 0; i < kPairs; ++i) ff.Set("b" + std::to_string(i), "0:" + pad);
+        for (int i = 0; i < 300; ++i) ff.Set("filler" + std::to_string(i), pad);
+        ff.Exec("COMMIT");
+        ff.Exec("PRAGMA wal_checkpoint(RESTART)");
+        std::atomic<bool> stop{false};
+        std::thread writer([&]() {
+            for (int i = 1; !stop.load(); ++i) {
+                const std::string pair = std::to_string(i % kPairs);
+                ff.Exec("BEGIN");
+                ff.Exec("UPDATE moz_cookies SET value='" + std::to_string(i) + "' WHERE name='a" + pair + "'");
+                ff.Exec("UPDATE moz_cookies SET value='" + std::to_string(i) + ":" + pad + "' WHERE name='b" + pair + "'");
+                ff.Exec("COMMIT");
+                if (i % 2 == 0) ff.Exec("PRAGMA wal_checkpoint(RESTART)");
+                std::this_thread::sleep_for(std::chrono::milliseconds(i % 20 == 0 ? 80 : 1));
+            }
+        });
+        int used = 0;
+        int tries = 0;
+        for (; tries < 40 && used < 12; ++tries) {
+            const std::filesystem::path dir = env.root / "case5" / ("copy" + std::to_string(tries));
+            if (CopyCompleteFirefoxCookies(ff.Dir(), dir)) {
+                ++used;
+                bool ok = false;
+                const std::string equal_pairs = QueryLikeYtDlp(dir,
+                    "SELECT count(*) FROM moz_cookies a JOIN moz_cookies b ON b.name='b'||substr(a.name,2) "
+                    "WHERE a.name GLOB 'a[0-9]' AND substr(b.value,1,length(a.value)+1)=a.value||':'", &ok);
+                TEST_CHECK(ok);
+                TEST_CHECK(equal_pairs == std::to_string(kPairs));
+            }
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+        stop.store(true);
+        writer.join();
+        std::cout << "[R84] copies used while writing: " << used << " of " << tries << "\n";
+        TEST_CHECK(used > 0);
+    }
+
+    TEST_PHASE("6. During the 30 minute wait, a login that only changes the log is noticed");
+    {
+        LoginTestResolver s(env, "case6");
+        FakeFirefox ff(s.Profile("a.default"));
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.ytdlp.TakeProfiles().size() == 1);
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.ytdlp.TakeProfiles().empty());
+        const auto db_time = std::filesystem::last_write_time(ff.Db());
+        const std::string db_content = TestReadFile(ff.Db());
+        ff.Login();
+        TEST_CHECK(std::filesystem::last_write_time(ff.Db()) == db_time && TestReadFile(ff.Db()) == db_content);
+        TEST_CHECK(s.Next().success);
+    }
+
+    TEST_PHASE("7. A log that restarts with the same size and time is noticed by its header");
+    {
+        LoginTestResolver s(env, "case7");
+        FakeFirefox ff(s.Profile("a.default"));
+        for (int i = 0; i < 8; ++i) ff.Set("filler" + std::to_string(i), std::string(900, 'f'));
+        ff.Exec("PRAGMA wal_checkpoint(FULL)");
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.ytdlp.TakeProfiles().size() == 1);
+        const auto wal_time = std::filesystem::last_write_time(ff.Wal());
+        const auto wal_size = std::filesystem::file_size(ff.Wal());
+        const auto db_time = std::filesystem::last_write_time(ff.Db());
+        ff.Login();
+        std::filesystem::last_write_time(ff.Wal(), wal_time);
+        TEST_CHECK(std::filesystem::file_size(ff.Wal()) == wal_size);
+        TEST_CHECK(std::filesystem::last_write_time(ff.Wal()) == wal_time);
+        TEST_CHECK(std::filesystem::last_write_time(ff.Db()) == db_time);
+        TEST_CHECK(s.Next().success);
+    }
+
+    TEST_PHASE("8. The copy is deleted after a failure and a cancellation, and leftovers are deleted on start");
+    {
+        const std::filesystem::path tmp = env.root / "case8" / "base" / "tmp";
+        std::filesystem::create_directories(tmp / "browser-123-4");
+        { std::ofstream f(tmp / "browser-123-4" / "cookies.sqlite"); f << "x"; }
+        std::filesystem::create_directories(tmp / "browser-notes");
+        { std::ofstream f(tmp / "browser-5-6"); f << "a file, not a copy"; }
+        { std::ofstream f(tmp / "other.txt"); f << "x"; }
+        LoginTestResolver s(env, "case8");
+        const std::vector<std::string> kept = {"browser-5-6", "browser-notes", "other.txt"};
+        TEST_CHECK(s.TempEntries() == kept);
+
+        FakeFirefox ff(s.Profile("a.default"));
+        ff.Logout();
+        std::size_t during = 0;
+        std::atomic<bool> cancel{false};
+        bool cancel_now = false;
+        s.ytdlp.on_browser_call = [&](const std::filesystem::path&) {
+            during = s.TempEntries().size();
+            if (cancel_now) {
+                cancel.store(true);
+                s.resolver.PollCancellations();
+            }
+        };
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(during == kept.size() + 1);
+        TEST_CHECK(s.TempEntries() == kept);
+
+        ff.Login();
+        cancel_now = true;
+        during = 0;
+        TEST_CHECK(!s.Next("video", &cancel).success);
+        TEST_CHECK(during == kept.size() + 1);
+        TEST_CHECK(s.TempEntries() == kept);
+    }
+
+    TEST_PHASE("9. Spaces and accents in the paths");
+    {
+        LoginTestResolver s(env, std::filesystem::path(u8"Usu\u00e1rio Jos\u00e9"));
+        FakeFirefox ff(s.Profile(std::filesystem::path(u8"a\u00e7\u00e3o \u00fanica.default")));
+        ff.Login();
+        TEST_CHECK(s.Next().success);
+        const auto seen = s.ytdlp.TakeProfiles();
+        TEST_CHECK(seen.size() == 1 && seen[0].find("browser-") != std::string::npos);
+        TEST_CHECK(s.TempEntries().empty());
+    }
+
+    TEST_PHASE("11. Chromium browsers are handed over as they are");
+    {
+        LoginTestResolver s(env, "case11");
+        const std::filesystem::path profile = (s.appdata / "Google" / "Chrome" / "User Data" / "Default").make_preferred();
+        std::filesystem::create_directories(profile / "Network");
+        for (const char* name : {"Cookies", "Cookies-wal"}) {
+            std::ofstream f(profile / "Network" / name);
+            f << "x";
+        }
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.ytdlp.TakeProfiles() == std::vector<std::string>{TestPathToUtf8(profile)});
+        TEST_CHECK(!std::filesystem::exists(s.base / "tmp"));
+    }
+
+    std::cout << "[PASS] TestRound84CompleteFirefoxLogin\n";
+}
+
+void TestRound85LoginChangeCallback() {
+    // OnAudioStreamLoginChange tells scripts once when the YouTube login stops working and once when it is back.
+    using Changes = std::vector<std::string>;
+    LoginTestRoot env("sampaudiostream_r85_tests");
+
+    TEST_PHASE("1. Every state change, from Firefox and from cookies.txt");
+    {
+        LoginTestResolver s(env, "case1a");
+        FakeFirefox ff(s.Profile("a.default"));
+        ff.Login();
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(s.Changes().empty());
+        ff.Logout();
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.Changes() == Changes{"down"});
+        ff.Login();
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(s.Changes() == Changes{"up:Firefox (a.default)"});
+    }
+    for (const std::string browsers : {"auto", "off"}) {
+        LoginTestResolver s(env, "case1b_" + browsers, browsers);
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.Changes() == Changes{"down"});
+        s.WriteCookiesTxt(true);
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(s.Changes() == Changes{"up:cookies.txt"});
+        s.WriteCookiesTxt(false);
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.Changes() == Changes{"down"});
+    }
+
+    TEST_PHASE("1. Age restriction, other errors, cancellation and an unblocked video change nothing");
+    {
+        LoginTestResolver s(env, "case1c");
+        FakeFirefox ff(s.Profile("a.default"));
+        const ResolveResult age = s.Next("age");
+        TEST_CHECK(!age.success && age.error == ErrorCode::AuthRequired);
+        TEST_CHECK(!s.Next("down").success);
+        std::atomic<bool> cancel{false};
+        s.ytdlp.on_browser_call = [&](const std::filesystem::path&) {
+            cancel.store(true);
+            s.resolver.PollCancellations();
+        };
+        ff.Set("other", "1");
+        TEST_CHECK(!s.Next("video", &cancel).success);
+        TEST_CHECK(cancel.load());
+        s.ytdlp.on_browser_call = nullptr;
+        TEST_CHECK(s.Next("open").success);
+        TEST_CHECK(s.Changes().empty());
+
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.Changes() == Changes{"down"});
+        TEST_CHECK(s.Next("open").success);
+        TEST_CHECK(!s.Next("age").success);
+        TEST_CHECK(!s.Next("down").success);
+        TEST_CHECK(s.Changes().empty());
+    }
+
+    TEST_PHASE("1. A request that reuses the login another one just found");
+    for (const std::string second_kind : {"video", "age"}) {
+        LoginTestResolver s(env, "case1d_" + second_kind);
+        FakeFirefox ff(s.Profile("a.default"));
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.Changes() == Changes{"down"});
+        ff.Login();
+        // The first request holds the discovery until the second one has been refused too.
+        const int plain_before = s.ytdlp.plain_calls.load();
+        std::atomic<bool> first_call{true};
+        s.ytdlp.on_browser_call = [&](const std::filesystem::path&) {
+            if (!first_call.exchange(false)) return;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (s.ytdlp.plain_calls.load() < plain_before + 2 && std::chrono::steady_clock::now() < until) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        };
+        std::atomic<bool> first_ok{false};
+        std::thread first([&]() { first_ok.store(s.Next().success); });
+        while (first_call.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const ResolveResult second = s.Next(second_kind);
+        first.join();
+        TEST_CHECK(first_ok.load());
+        TEST_CHECK(second.success == (second_kind == "video"));
+        TEST_CHECK(s.ytdlp.TakeProfiles().size() == 3); // First failure, discovery and reuse
+        TEST_CHECK(s.Changes() == Changes{"up:Firefox (a.default)"});
+    }
+
+    TEST_PHASE("2/4. Simultaneous and repeated refusals are reported once");
+    {
+        LoginTestResolver s(env, "case2");
+        FakeFirefox ff(s.Profile("a.default"));
+        std::vector<std::thread> requests;
+        std::atomic<int> blocked{0};
+        for (int i = 0; i < 3; ++i) {
+            requests.emplace_back([&]() {
+                if (s.Blocked()) blocked.fetch_add(1);
+            });
+        }
+        for (auto& t : requests) t.join();
+        TEST_CHECK(blocked.load() == 3);
+        for (int i = 0; i < 10; ++i) TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.Changes() == Changes{"down"});
+    }
+
+    // From here on through the engine: queue, main thread and gamemode lifecycle.
+    const std::filesystem::path appdata = env.root / "engine" / "appdata";
+    FakeFirefox ff(appdata / "Mozilla" / "Firefox" / "Profiles" / "qs9l8ges.default");
+    SetBrowserCookieSearchBaseDirsForTesting(true, {TestPathToUtf8(appdata), std::string(), std::string()});
+    MockPlatformHost host;
+    host.tracks_gamemode = true;
+    FakeYtDlp ytdlp;
+    AudioEngine engine(host, env.Config(env.root / "engine" / "base"));
+    TEST_CHECK(engine.Initialize());
+    TEST_CHECK(engine.BinariesForTesting().WaitUntilSettled(std::chrono::seconds(2)));
+    StreamResolver& resolver = engine.ResolverForTesting();
+    ytdlp.Attach(resolver);
+    resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+    int seq = 0;
+    const auto request = [&]() {
+        // Requests run in a worker thread, like the real ones.
+        bool ok = false;
+        std::thread([&]() {
+            ok = resolver.Resolve("https://www.youtube.com/watch?v=video" + std::to_string(seq++)).success;
+        }).join();
+        return ok;
+    };
+
+    TEST_PHASE("5. A change found before the gamemode loads waits for it");
+    TEST_CHECK(!request());
+    PumpEngineTicks(engine, 3);
+    TEST_CHECK(host.login_changes.empty());
+    engine.OnGameModeLoaded();
+    PumpEngineTicks(engine, 3);
+    TEST_CHECK(host.login_changes == Changes{"down"});
+
+    TEST_PHASE("6. A gamemode restart does not repeat it");
+    engine.Reset();
+    PumpEngineTicks(engine, 2);
+    engine.OnGameModeLoaded();
+    TEST_CHECK(!request());
+    PumpEngineTicks(engine, 3);
+    TEST_CHECK(host.login_changes == Changes{"down"});
+
+    TEST_PHASE("3/7. Down, up and down arrive in order, and the source has no path");
+    ff.Login();
+    TEST_CHECK(request());
+    ff.Logout();
+    TEST_CHECK(!request());
+    engine.Tick();
+    TEST_CHECK((host.login_changes == Changes{"down", "up:Firefox (qs9l8ges.default)", "down"}));
+
+    TEST_PHASE("8. The callback can use the plugin");
+    ChannelId created = INVALID_CHANNEL_ID;
+    host.on_login_change = [&]() {
+        created = engine.CreateChannel("R85", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        TEST_CHECK(engine.PlayChannel(created, "https://www.youtube.com/watch?v=openfromcallback"));
+        resolver.TakeLoginChanges(); // Needs the login lock
+        TEST_CHECK(engine.GetChannelCount() == 1);
+    };
+    ff.Login();
+    TEST_CHECK(request());
+    engine.Tick();
+    TEST_CHECK(created != INVALID_CHANNEL_ID);
+    TEST_CHECK(host.login_changes.size() == 4);
+    host.on_login_change = nullptr;
+    TEST_CHECK(engine.StopChannel(created));
+
+    TEST_PHASE("9. What is still queued at shutdown is discarded");
+    ff.Logout();
+    TEST_CHECK(!request());
+    engine.Shutdown();
+    TEST_CHECK(resolver.TakeLoginChanges().empty());
+    TEST_CHECK(host.login_changes.size() == 4);
+
+    std::cout << "[PASS] TestRound85LoginChangeCallback\n";
+}
+
+void TestRound86ChunkedMediaDownload() {
+    // YouTube serves a whole-file request at about twice the playback speed, and small byte ranges at full speed.
+    constexpr std::size_t kChunk = 2 * 1024 * 1024;
+    const auto build_media = [](std::uint32_t duration_ms) {
+        std::string wav = BuildTestWavBytes(48000, duration_ms);
+        std::uint32_t noise = 1;
+        for (std::size_t i = 44; i + 1 < wav.size(); i += 2) {
+            noise = noise * 1664525u + 1013904223u;
+            wav[i + 1] = static_cast<char>((noise >> 24) % 32); // A piece lost, repeated or swapped changes the audio
+        }
+        return wav;
+    };
+    const std::string song = build_media(52000);       // ~4.8 MB: three pieces
+    const std::string long_track = build_media(88000); // ~8.4 MB
+    TEST_CHECK(song.size() > 2 * kChunk && song.size() < 3 * kChunk);
+    TEST_CHECK(long_track.size() > 4 * kChunk);
+
+    struct Request {
+        std::string path;
+        std::string range;
+    };
+    std::mutex mtx;
+    std::vector<Request> requests;
+    std::atomic<int> in_flight{0};
+    asio::io_context io;
+    asio::ip::tcp::acceptor acc(io, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    const std::uint16_t port = acc.local_endpoint().port();
+    std::atomic<bool> stop_srv{false};
+    std::thread srv([&]() {
+        std::map<std::string, int> hits;
+        while (!stop_srv.load()) {
+            asio::ip::tcp::socket sock(io);
+            std::error_code ec;
+            acc.accept(sock, ec);
+            if (ec || stop_srv.load()) break;
+            ConfigureTestSocketTimeouts(sock);
+            asio::streambuf sbuf;
+            asio::read_until(sock, sbuf, "\r\n\r\n", ec);
+            if (ec) continue;
+            in_flight.fetch_add(1);
+            const std::string raw(asio::buffers_begin(sbuf.data()), asio::buffers_end(sbuf.data()));
+            const std::size_t path_at = raw.find(' ') + 1;
+            const std::string path = raw.substr(path_at, raw.find(' ', path_at) - path_at);
+            const std::string media_path = path.substr(0, path.find("-new"));
+            const std::string& media = path.rfind("/long", 0) == 0 ? long_track : song;
+            std::string range;
+            const std::size_t rpos = raw.find("Range: bytes=");
+            if (rpos != std::string::npos) range = raw.substr(rpos + 13, raw.find('\r', rpos) - rpos - 13);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                requests.push_back({path, range});
+            }
+            const int hit = ++hits[path];
+            std::size_t from = 0;
+            std::size_t to = media.size() - 1;
+            if (!range.empty() && media_path != "/norange") {
+                from = static_cast<std::size_t>(std::strtoull(range.c_str(), nullptr, 10));
+                const std::string end = range.substr(range.find('-') + 1);
+                if (!end.empty()) to = std::min<std::size_t>(to, static_cast<std::size_t>(std::strtoull(end.c_str(), nullptr, 10)));
+            }
+            const bool partial = !range.empty() && media_path != "/norange";
+            std::string hdr;
+            // The connection fails three times in a row before the second piece.
+            if (media_path == "/outage" && hit >= 2 && hit <= 4) {
+                sock.set_option(asio::socket_base::linger(true, 0), ec);
+                sock.close(ec);
+                in_flight.fetch_sub(1);
+                continue;
+            }
+            // Each address stops working after one piece.
+            if (media_path == "/expires" && hit > 1) {
+                hdr = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                asio::write(sock, asio::buffer(hdr), ec);
+            } else {
+                hdr = std::string(partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n") +
+                      "Content-Type: audio/wav\r\nContent-Length: " + std::to_string(to - from + 1) + "\r\n";
+                if (partial && media_path != "/nototal") {
+                    hdr += "Content-Range: bytes " + std::to_string(from) + "-" + std::to_string(to) + "/" +
+                           std::to_string(media.size()) + "\r\n";
+                }
+                hdr += "Connection: close\r\n\r\n";
+                asio::write(sock, asio::buffer(hdr), ec);
+                std::size_t count = to - from + 1;
+                // Two drops before each whole piece: more than a single download is retried.
+                if ((media_path == "/drops" && hit % 3 != 0) || media_path == "/broken") count = std::min<std::size_t>(count, 300000);
+                if (!ec) asio::write(sock, asio::buffer(media.data() + from, count), ec);
+            }
+            sock.close(ec);
+            in_flight.fetch_sub(1);
+        }
+    });
+    const std::string base = "http://127.0.0.1:" + std::to_string(port);
+    HttpClient::SetSecurityPolicy(HttpSecurityPolicy{true, "127.0.0.1", "", 0});
+
+    struct Played {
+        bool ok{false};
+        std::string error;
+        std::string mp3;
+        std::vector<Request> requests;
+    };
+    int re_resolves = 0;
+    const auto play = [&](const std::string& path, std::uint64_t chunk_size, std::uint32_t prefetch_mb = 8) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            requests.clear();
+        }
+        TrackMetadata meta;
+        meta.direct_media_url = base + path;
+        meta.container_ext = "wav";
+        meta.format_id = "251";
+        meta.source_type = SourceType::ExtractorStream;
+        meta.http_chunk_size = chunk_size;
+        TranscoderConfig tcfg;
+        tcfg.pace_realtime = false;
+        tcfg.max_prefetch_mb = prefetch_mb;
+        tcfg.re_resolve_callback = [&](const TrackMetadata& failed, const std::atomic<bool>&, TrackMetadata& out, std::string&) {
+            out = failed;
+            out.direct_media_url = base + path + "-new" + std::to_string(++re_resolves);
+            return true;
+        };
+        auto buf = std::make_shared<AudioStreamBuffer>(4 * 1024 * 1024);
+        std::atomic<bool> cancel{false}, pause{false};
+        std::atomic<float> vol{100.0f};
+        ErrorCode ec = ErrorCode::None;
+        Played out;
+        AudioTranscoder tr(meta, tcfg, buf);
+        out.ok = tr.Run(cancel, pause, vol, out.error, &ec);
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(buf->TotalWritten()));
+        bytes.resize(buf->PeekAt(0, bytes.data(), bytes.size()));
+        out.mp3.assign(bytes.begin(), bytes.end());
+        std::lock_guard<std::mutex> lk(mtx);
+        out.requests = requests;
+        return out;
+    };
+    const auto piece = [&](std::size_t n) {
+        return std::to_string(n * kChunk) + "-" + std::to_string((n + 1) * kChunk - 1);
+    };
+
+    TEST_PHASE("1. A file without the piece size is requested whole, as before");
+    const Played whole = play("/song", 0);
+    TEST_CHECK(whole.ok && whole.mp3.size() > 500000);
+    TEST_CHECK(whole.requests.size() == 1 && whole.requests[0].range.empty());
+
+    TEST_PHASE("2. With it, the file comes in small pieces, in order, and the audio is the same");
+    {
+        const Played p = play("/song", 10485760);
+        TEST_CHECK(p.ok);
+        TEST_CHECK(p.requests.size() == 3);
+        for (std::size_t i = 0; i < 3; ++i) TEST_CHECK(p.requests[i].range == piece(i));
+        TEST_CHECK(p.mp3 == whole.mp3);
+        const Played small = play("/song", 1500000, 1);
+        TEST_CHECK(small.ok && small.requests.size() == 4 && small.requests[1].range == "1500000-2999999");
+        TEST_CHECK(small.mp3 == whole.mp3);
+    }
+
+    TEST_PHASE("3. A server that ignores ranges, or hides the file size, still plays");
+    {
+        const Played ignored = play("/norange", 10485760);
+        TEST_CHECK(ignored.ok && ignored.requests.size() == 1 && ignored.mp3 == whole.mp3);
+        const Played no_total = play("/nototal", 10485760);
+        TEST_CHECK(no_total.ok && no_total.mp3 == whole.mp3);
+        TEST_CHECK(no_total.requests.size() == 2 && no_total.requests[1].range.empty());
+    }
+
+    TEST_PHASE("4. Dropped connections are resumed, with a full set of retries for each piece");
+    {
+        const Played p = play("/drops", 10485760);
+        TEST_CHECK(p.ok);
+        TEST_CHECK(p.requests.size() == 6); // Four drops
+        TEST_CHECK(p.mp3 == whole.mp3);
+        const Played broken = play("/broken", 10485760);
+        TEST_CHECK(!broken.ok && broken.requests.size() == 3); // A server that always drops is given up as before
+    }
+
+    TEST_PHASE("5. An address that expires between pieces is replaced, more than once");
+    {
+        re_resolves = 0;
+        const Played p = play("/expires", 10485760);
+        TEST_CHECK(p.ok);
+        TEST_CHECK(re_resolves == 2);
+        TEST_CHECK(p.requests.back().range == piece(2));
+        TEST_CHECK(p.mp3 == whole.mp3);
+    }
+
+    TEST_PHASE("6. A long track only asks for the next piece when it fits, and leaves no connection open");
+    {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            requests.clear();
+        }
+        TrackMetadata meta;
+        meta.direct_media_url = base + "/long";
+        meta.container_ext = "wav";
+        meta.source_type = SourceType::ExtractorStream;
+        meta.http_chunk_size = 10485760;
+        TranscoderConfig tcfg;
+        tcfg.initial_burst_ms = 2000;
+        tcfg.max_prefetch_mb = 4;
+        auto buf = std::make_shared<AudioStreamBuffer>(1024 * 1024);
+        std::atomic<bool> cancel{false}, pause{false};
+        std::atomic<float> vol{100.0f};
+        std::string err;
+        ErrorCode ec = ErrorCode::None;
+        AudioTranscoder tr(meta, tcfg, buf);
+        std::thread run([&]() { tr.Run(cancel, pause, vol, err, &ec); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        std::size_t asked = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            asked = requests.size();
+        }
+        const int open = in_flight.load();
+        const std::uint64_t written = buf->TotalWritten();
+        cancel.store(true);
+        HttpClient::PollCancellations();
+        run.join();
+        TEST_CHECK(asked == 2);
+        TEST_CHECK(open == 0);
+        TEST_CHECK(written > 30000);
+    }
+
+    TEST_PHASE("7. The piece size comes from yt-dlp");
+    {
+        LoginTestRoot env("sampaudiostream_r86_tests");
+        LoginTestResolver s(env, "case7", "off");
+        std::string json;
+        s.resolver.SetYtDlpTestHook([&](const std::vector<std::string>&, std::string& out, std::string&, int,
+                                        const std::atomic<bool>*) { out = json; return true; });
+        const std::string fmt = "\"format_id\":\"251\",\"acodec\":\"opus\",\"ext\":\"webm\",\"url\":\"" + base + "/song\"";
+        const std::string opts = ",\"downloader_options\":{\"http_chunk_size\":10485760}";
+        const auto chunk_of = [&](const std::string& body) {
+            json = "{\"id\":\"r86\",\"title\":\"T\"," + body + "}";
+            const ResolveResult r = s.Next();
+            TEST_CHECK(r.success);
+            return r.metadata.http_chunk_size;
+        };
+        TEST_CHECK(chunk_of(fmt + opts) == 10485760);
+        TEST_CHECK(chunk_of(fmt) == 0);
+        TEST_CHECK(chunk_of(fmt + ",\"downloader_options\":{\"http_chunk_size\":null}") == 0);
+        TEST_CHECK(chunk_of(fmt + ",\"downloader_options\":{\"http_chunk_size\":-5}") == 0);
+        TEST_CHECK(chunk_of("\"requested_formats\":[{" + fmt + opts + "}]") == 10485760);
+    }
+
+    TEST_PHASE("8. A short outage before a piece waits and tries again, like the first request");
+    {
+        HttpClient::SetSecurityPolicy(HttpSecurityPolicy{true, "127.0.0.1", "", 0}); // Phase 7 cleared it
+        const auto started = std::chrono::steady_clock::now();
+        const Played p = play("/outage", 10485760);
+        const auto took = std::chrono::steady_clock::now() - started;
+        TEST_CHECK(p.ok);
+        TEST_CHECK(p.requests.size() == 6);
+        TEST_CHECK(p.requests[4].range == piece(1));
+        TEST_CHECK(p.mp3 == whole.mp3);
+        TEST_CHECK(took >= std::chrono::milliseconds(2000)); // The 500 ms and 1500 ms waits
+    }
+
+    HttpClient::SetSecurityPolicy({});
+    stop_srv.store(true);
+    StopTestAcceptor(acc, port);
+    srv.join();
+    std::cout << "[PASS] TestRound86ChunkedMediaDownload\n";
+}
+
+void TestRound87OneVideoKeepsTheLogin() {
+    // A video that is removed, private or age restricted fails even with a good login. Only a refused login may start
+    // the 30 minute wait, stop using cookies.txt or report the login as down.
+    using Changes = std::vector<std::string>;
+    using Profiles = std::vector<std::string>;
+    LoginTestRoot env("sampaudiostream_r87_tests");
+    const auto set_age = [](const FakeFirefox& ff, int minutes) {
+        std::filesystem::last_write_time(ff.Db(), std::filesystem::file_time_type::clock::now() - std::chrono::minutes(minutes));
+    };
+
+    TEST_PHASE("1. A removed or private video as the first request keeps the login, with Firefox closed");
+    for (const std::string kind : {"gone", "private", "mature"}) {
+        LoginTestResolver s(env, "case1_" + kind);
+        FakeFirefox ff(s.Profile("a.default"));
+        ff.Login();
+        ff.Close();
+        const ResolveResult r = s.Next(kind);
+        TEST_CHECK(!r.success && r.error == ErrorCode::ExtractionFailed);
+        const char* expected = kind == "gone" ? "Video unavailable" : kind == "private" ? "Private video" : "inappropriate";
+        TEST_CHECK(r.error_message.find(expected) != std::string::npos);
+        TEST_CHECK(env.CountLogs("is blocking this server's IP") == 0);
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(s.ytdlp.TakeProfiles().size() == 2); // One discovery, then the pinned login
+        TEST_CHECK(s.Changes().empty());
+    }
+
+    TEST_PHASE("3. An age restricted video as the first request keeps the login");
+    {
+        LoginTestResolver s(env, "case3");
+        FakeFirefox ff(s.Profile("a.default"));
+        ff.Login();
+        ff.Close();
+        const ResolveResult r = s.Next("adult");
+        TEST_CHECK(!r.success && r.error == ErrorCode::AuthRequired);
+        TEST_CHECK(r.error_message.find("age restriction") != std::string::npos);
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(s.resolver.GetCookieDiscoveryCountForTesting() == 1);
+        TEST_CHECK(s.Changes().empty());
+    }
+
+    TEST_PHASE("4. An age restricted video does not drop the Firefox login in use");
+    {
+        LoginTestResolver s(env, "case4");
+        FakeFirefox ff(s.Profile("a.default"));
+        ff.Login();
+        TEST_CHECK(s.Next().success);
+        for (const std::string kind : {"adult", "age"}) {
+            const ResolveResult r = s.Next(kind);
+            TEST_CHECK(!r.success && r.error == ErrorCode::AuthRequired);
+            TEST_CHECK(r.error_message.find("age restriction") != std::string::npos);
+        }
+        const int searches = s.resolver.GetCookieDiscoveryCountForTesting();
+        const int plain = s.ytdlp.plain_calls.load();
+        s.ytdlp.TakeProfiles();
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(s.ytdlp.TakeProfiles().size() == 1);
+        TEST_CHECK(s.ytdlp.plain_calls.load() == plain);
+        TEST_CHECK(s.resolver.GetCookieDiscoveryCountForTesting() == searches);
+        TEST_CHECK(s.Changes().empty());
+        // A real refusal still drops it.
+        ff.Logout();
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.Changes() == Changes{"down"});
+    }
+
+    TEST_PHASE("5. An age restricted video does not drop the cookies file in use");
+    for (const std::string browsers : {"auto", "off"}) {
+        for (const bool configured : {false, true}) {
+            const std::string name = "case5_" + browsers + (configured ? "_file" : "");
+            const std::filesystem::path file = env.root / name / "base" / (configured ? "mine.txt" : "cookies.txt");
+            std::filesystem::create_directories(file.parent_path());
+            { std::ofstream f(file); f << "# Netscape HTTP Cookie File\nLOGIN ok\n"; }
+            LoginTestResolver s(env, name, browsers, configured ? file : std::filesystem::path());
+            TEST_CHECK(s.Next().success);
+            for (int i = 0; i < 2; ++i) {
+                const ResolveResult r = s.Next("adult");
+                TEST_CHECK(!r.success && r.error == ErrorCode::AuthRequired);
+            }
+            TEST_CHECK(s.Next().success);
+            TEST_CHECK(s.ytdlp.plain_calls.load() == 0);
+            TEST_CHECK(s.Changes().empty());
+        }
+        // The same for a file added while the server runs and first used by an age restricted or a removed video.
+        for (const std::string kind : {"adult", "gone"}) {
+            LoginTestResolver s(env, "case5_new_" + browsers + "_" + kind, browsers);
+            TEST_CHECK(s.Blocked());
+            TEST_CHECK(s.Changes() == Changes{"down"});
+            s.WriteCookiesTxt(true);
+            const ResolveResult r = s.Next(kind);
+            TEST_CHECK(!r.success && (r.error == ErrorCode::AuthRequired) == (kind == "adult"));
+            TEST_CHECK(s.Changes() == Changes{"up:cookies.txt"});
+            const int plain = s.ytdlp.plain_calls.load();
+            TEST_CHECK(s.Next().success);
+            TEST_CHECK(s.ytdlp.plain_calls.load() == plain);
+            TEST_CHECK(s.Changes().empty());
+        }
+    }
+
+    TEST_PHASE("6. Age restricted videos in a row search the browsers once, then only for a changed profile");
+    {
+        LoginTestResolver s(env, "case6");
+        FakeFirefox a(s.Profile("a.default"));
+        FakeFirefox b(s.Profile("b.default"));
+        a.Login();
+        a.Close();
+        set_age(a, 1);
+        set_age(b, 5);
+        TEST_CHECK(s.Next().success);
+        s.ytdlp.TakeProfiles();
+        for (int i = 0; i < 4; ++i) TEST_CHECK(!s.Next("adult").success);
+        // Four tries with the login in use and one with the other profile.
+        TEST_CHECK(s.ytdlp.TakeProfiles().size() == 5);
+        TEST_CHECK(s.resolver.GetCookieDiscoveryCountForTesting() == 2);
+        b.Set("other", "1");
+        s.resolver.SetCookieEarlyRetryIntervalMsForTesting(60000);
+        TEST_CHECK(!s.Next("adult").success);
+        TEST_CHECK(s.ytdlp.TakeProfiles().size() == 1);
+        s.resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+        TEST_CHECK(!s.Next("adult").success);
+        TEST_CHECK(s.ytdlp.TakeProfiles().size() == 2);
+        TEST_CHECK(s.resolver.GetCookieDiscoveryCountForTesting() == 3);
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(s.Changes().empty());
+    }
+
+    TEST_PHASE("7. Another profile with a verified account is found and used");
+    {
+        LoginTestResolver s(env, "case7");
+        FakeFirefox a(s.Profile("a.default"));
+        FakeFirefox b(s.Profile("b.default"));
+        FakeFirefox c(s.Profile("c.default"));
+        a.Login();
+        b.Login();
+        c.Login();
+        c.Set("ADULT", "ok");
+        a.Close();
+        b.Close();
+        c.Close();
+        set_age(a, 1);
+        set_age(b, 5);
+        set_age(c, 9);
+        const std::string pa = TestPathToUtf8(a.Dir());
+        const std::string pb = TestPathToUtf8(b.Dir());
+        const std::string pc = TestPathToUtf8(c.Dir());
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(s.ytdlp.TakeProfiles() == Profiles{pa});
+        TEST_CHECK(s.Next("adult").success);
+        TEST_CHECK((s.ytdlp.TakeProfiles() == Profiles{pa, pb, pc}));
+        TEST_CHECK(s.Next("adult").success);
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK((s.ytdlp.TakeProfiles() == Profiles{pc, pc}));
+        TEST_CHECK(s.Changes().empty());
+    }
+
+    TEST_PHASE("8. An age restricted video before the block does not delay the search for a login");
+    {
+        LoginTestResolver s(env, "case8");
+        FakeFirefox ff(s.Profile("a.default"));
+        ff.Login();
+        ff.Close();
+        TEST_CHECK(s.Next("open").success);
+        const ResolveResult r = s.Next("age");
+        TEST_CHECK(!r.success && r.error == ErrorCode::AuthRequired);
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(s.Changes().empty());
+    }
+
+    TEST_PHASE("9. A network error or a timeout in Firefox is not a refusal: it is tried again after the interval");
+    for (const bool timeout : {false, true}) {
+        LoginTestResolver s(env, timeout ? "case9_time" : "case9_net");
+        FakeFirefox ff(s.Profile("a.default"));
+        ff.Login();
+        ff.Close();
+        s.ytdlp.browser_error = timeout
+            ? "Extractor timed out"
+            : "ERROR: [youtube] r87: Unable to download API page: HTTPSConnectionPool(host='www.youtube.com', port=443): "
+              "Read timed out. (read timeout=20.0)";
+        s.resolver.SetCookieEarlyRetryIntervalMsForTesting(60000);
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.ytdlp.TakeProfiles().size() == 1);
+        s.ytdlp.browser_error.clear();
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.ytdlp.TakeProfiles().empty());
+        s.resolver.SetCookieEarlyRetryIntervalMsForTesting(0);
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(s.Changes().empty());
+    }
+    for (const bool reached : {false, true}) {
+        // A profile that was not reached in time is not a refusal either.
+        LoginTestResolver s(env, reached ? "case9_reached" : "case9_late");
+        FakeFirefox a(s.Profile("a.default"));
+        FakeFirefox b(s.Profile("b.default"));
+        b.Login();
+        a.Close();
+        b.Close();
+        set_age(a, 1);
+        set_age(b, 5);
+        if (!reached) {
+            s.resolver.SetCookieDiscoveryBudgetMsForTesting(100);
+            s.ytdlp.on_browser_call = [](const std::filesystem::path&) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            };
+            TEST_CHECK(s.Blocked());
+            TEST_CHECK(s.ytdlp.TakeProfiles() == Profiles{TestPathToUtf8(a.Dir())});
+            TEST_CHECK(s.Changes().empty());
+            TEST_CHECK(s.Next().success);
+            TEST_CHECK(s.ytdlp.TakeProfiles() == Profiles{TestPathToUtf8(b.Dir())});
+        } else {
+            TEST_CHECK(s.Next().success);
+            TEST_CHECK(s.ytdlp.TakeProfiles().size() == 2);
+        }
+        TEST_CHECK(s.Changes().empty());
+    }
+    {
+        // Chromium browsers usually fail on their own, so their errors count as a refusal.
+        LoginTestResolver s(env, "case9_chrome");
+        const std::filesystem::path profile = s.appdata / "Google" / "Chrome" / "User Data" / "Default" / "Network";
+        std::filesystem::create_directories(profile);
+        { std::ofstream f(profile / "Cookies"); f << "x"; }
+        s.ytdlp.browser_error = "ERROR: [youtube] r87: Unable to download API page: HTTP Error 503: Service Unavailable";
+        for (int i = 0; i < 2; ++i) TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.ytdlp.TakeProfiles().size() == 1);
+        TEST_CHECK(s.Changes() == Changes{"down"});
+    }
+
+    TEST_PHASE("10. A login that is really refused waits 30 minutes and is reported once");
+    for (const bool network_first : {false, true}) {
+        LoginTestResolver s(env, network_first ? "case10_net" : "case10");
+        FakeFirefox ff(s.Profile("a.default"));
+        ff.Logout();
+        ff.Close();
+        if (network_first) {
+            // Nothing is reported until the profile could be checked.
+            s.ytdlp.browser_error = "ERROR: [youtube] r87: Unable to download API page: HTTP Error 503: Service Unavailable";
+            TEST_CHECK(s.Blocked());
+            TEST_CHECK(s.ytdlp.TakeProfiles().size() == 1);
+            TEST_CHECK(s.Changes().empty());
+            s.ytdlp.browser_error.clear();
+        }
+        for (int i = 0; i < 4; ++i) TEST_CHECK(s.Blocked());
+        const ResolveResult r = s.Next("gone");
+        TEST_CHECK(!r.success && r.error == ErrorCode::AuthRequired);
+        TEST_CHECK(s.ytdlp.TakeProfiles().size() == 1);
+        TEST_CHECK(s.resolver.GetCookieDiscoveryCountForTesting() == (network_first ? 2 : 1));
+        TEST_CHECK(s.Changes() == Changes{"down"});
+    }
+
+    TEST_PHASE("11. A new login first used by a removed video is reported once, and not as down again");
+    {
+        LoginTestResolver s(env, "case11");
+        FakeFirefox ff(s.Profile("a.default"));
+        TEST_CHECK(s.Blocked());
+        TEST_CHECK(s.Changes() == Changes{"down"});
+        ff.Login();
+        const ResolveResult r = s.Next("gone");
+        TEST_CHECK(!r.success && r.error == ErrorCode::ExtractionFailed);
+        TEST_CHECK(s.Changes() == Changes{"up:Firefox (a.default)"});
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(!s.Next("adult").success);
+        TEST_CHECK(!s.Next("gone").success);
+        TEST_CHECK(s.Next().success);
+        TEST_CHECK(s.Changes().empty());
+    }
+
+    TEST_PHASE("12. A playlist channel skips removed videos without counting a missing login");
+    {
+        const std::string wav = BuildTestWavBytes(16000, 600);
+        asio::io_context io;
+        asio::ip::tcp::acceptor acc(io, asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+        const std::uint16_t port = acc.local_endpoint().port();
+        std::atomic<bool> stop_srv{false};
+        std::thread srv([&]() {
+            const std::string reply = "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " +
+                                      std::to_string(wav.size()) + "\r\nConnection: close\r\n\r\n" + wav;
+            while (!stop_srv.load()) {
+                asio::ip::tcp::socket sock(io);
+                std::error_code ec;
+                acc.accept(sock, ec);
+                if (ec || stop_srv.load()) break;
+                ConfigureTestSocketTimeouts(sock);
+                asio::streambuf sbuf;
+                asio::read_until(sock, sbuf, "\r\n\r\n", ec);
+                if (!ec) asio::write(sock, asio::buffer(reply), ec);
+            }
+        });
+        const std::filesystem::path appdata = env.root / "case12" / "appdata";
+        FakeFirefox ff(appdata / "Mozilla" / "Firefox" / "Profiles" / "a.default");
+        ff.Login();
+        ff.Close();
+        SetBrowserCookieSearchBaseDirsForTesting(true, {TestPathToUtf8(appdata), std::string(), std::string()});
+        MockPlatformHost host;
+        FakeYtDlp ytdlp;
+        ytdlp.media_url = "http://127.0.0.1:" + std::to_string(port) + "/a.wav";
+        PluginConfig cfg = env.Config(env.root / "case12" / "base");
+        cfg.transcoder_burst_ms = 2000;
+        AudioEngine engine(host, cfg);
+        TEST_CHECK(engine.Initialize());
+        TEST_CHECK(engine.BinariesForTesting().WaitUntilSettled(std::chrono::seconds(2)));
+        ytdlp.Attach(engine.ResolverForTesting());
+        const ChannelId cid = engine.CreateChannel("R87", INVALID_PLAYER_ID, "", ChannelDestroyMode::Manual, 0, false);
+        TEST_CHECK(engine.SetChannelPlaylistMode(cid, true));
+        for (const std::string id : {"gone12a", "video12b", "gone12c", "video12d"}) {
+            TEST_CHECK(engine.QueueChannel(cid, "https://www.youtube.com/watch?v=" + id));
+        }
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        std::size_t started = 0;
+        while (started < 2 && std::chrono::steady_clock::now() < until) {
+            engine.Tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::lock_guard<std::mutex> lk(host.mtx);
+            started = host.channel_track_starts.size();
+        }
+        PumpEngineTicks(engine, 3);
+        engine.Shutdown();
+        HttpClient::SetSecurityPolicy(HttpSecurityPolicy{true, "127.0.0.1", "127.0.0.1", 0}); // Cleared by the engine
+        stop_srv.store(true);
+        StopTestAcceptor(acc, port);
+        srv.join();
+        TEST_CHECK(started == 2);
+        TEST_CHECK(host.channel_errors.size() == 2);
+        for (const auto& e : host.channel_errors) {
+            TEST_CHECK(e.error_code == static_cast<std::int32_t>(ErrorCode::ExtractionFailed));
+        }
+        TEST_CHECK(host.login_changes.empty());
+    }
+
+    TEST_PHASE("13. Simultaneous requests: the normal one plays whichever of them finds the login");
+    for (int round = 0; round < 9; ++round) {
+        LoginTestResolver s(env, "case13_" + std::to_string(round));
+        FakeFirefox ff(s.Profile("a.default"));
+        ff.Login();
+        ff.Close();
+        const std::array<std::string, 3> kinds = {"gone", "adult", "video"};
+        const std::string first = kinds[static_cast<std::size_t>(round) % 3];
+        // `first` searches the browsers while the other two, refused as well, wait for it.
+        std::atomic<bool> searching{false};
+        s.ytdlp.on_browser_call = [&](const std::filesystem::path&) {
+            if (searching.exchange(true)) return;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (s.ytdlp.plain_calls.load() < 3 && std::chrono::steady_clock::now() < until) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(round < 3 ? 60 : 0));
+        };
+        std::map<std::string, ResolveResult> results;
+        for (const auto& kind : kinds) results[kind];
+        std::vector<std::thread> requests;
+        const auto start = [&](const std::string& kind) {
+            ResolveResult& r = results[kind];
+            requests.emplace_back([&s, &r, kind]() { r = s.Next(kind); });
+        };
+        start(first);
+        while (!searching.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        for (const auto& kind : kinds) {
+            if (kind != first) start(kind);
+        }
+        for (auto& t : requests) t.join();
+        TEST_CHECK(results["video"].success);
+        TEST_CHECK(!results["gone"].success && results["gone"].error == ErrorCode::ExtractionFailed);
+        TEST_CHECK(!results["adult"].success && results["adult"].error == ErrorCode::AuthRequired);
+        TEST_CHECK(s.Changes().empty());
+        TEST_CHECK(s.Next().success);
+    }
+
+    TEST_PHASE("14. The meaning of each yt-dlp message");
+    {
+        using Check = StreamResolver::LoginCheck;
+        const auto check = [](const std::string& text, bool timed_out = false) {
+            return StreamResolver::ClassifyLoginFailure(text, timed_out);
+        };
+        const std::string hint = ". Use --cookies-from-browser or --cookies for the authentication";
+        const std::string yt = "ERROR: [youtube] dQw4w9WgXcQ: ";
+        TEST_CHECK(check(yt + "Sign in to confirm you\xE2\x80\x99re not a bot" + hint) == Check::Refused);
+        TEST_CHECK(check(yt + "Sign in to confirm you're not a bot" + hint, true) == Check::Refused);
+        TEST_CHECK(check(yt + "Sign in to confirm your age. This video may be inappropriate for some users" + hint) ==
+                   Check::AgeRefused);
+        for (const std::string network : {
+                 "Unable to download API page: HTTPSConnectionPool(host='www.youtube.com', port=443): Read timed out.",
+                 "Unable to download webpage: [Errno 11001] getaddrinfo failed (caused by TransportError())",
+                 "Unable to download API page: HTTP Error 429: Too Many Requests",
+                 "HTTP Error 503: Service Unavailable",
+                 "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed",
+                 "Failed to resolve 'www.youtube.com'",
+                 "[Errno 111] Connection refused",
+                 "('Connection aborted.', RemoteDisconnected())",
+                 "512 bytes read, 1024 more expected",
+                 "Failed to extract any player response",
+                 "All player responses are invalid. Your IP is likely being blocked by Youtube",
+                 "This video is not available. YouTube is requiring a captcha challenge before playback"}) {
+            TEST_CHECK(check(yt + network) == Check::Inconclusive);
+        }
+        TEST_CHECK(check("Extractor timed out", true) == Check::Inconclusive);
+        TEST_CHECK(check("", true) == Check::Inconclusive);
+        for (const std::string video : {
+                 "Video unavailable",
+                 "Video unavailable. This video has been removed by the uploader",
+                 "Private video. Sign in if you've been granted access to this video",
+                 "This video may be inappropriate for some users.",
+                 "The uploader has not made this video available in your country",
+                 "Join this channel to get access to members-only content like this video, and other exclusive perks."}) {
+            TEST_CHECK(check(yt + video) == Check::VideoError);
+            // A failed request that yt-dlp repeated is only a warning.
+            TEST_CHECK(check("WARNING: [youtube] Unable to download webpage: timed out. Retrying (1/3)...\n" + yt + video + "\n") ==
+                       Check::VideoError);
+        }
+        TEST_CHECK(check("ERROR: [youtube:tab] PL123: YouTube said: The playlist does not exist.") == Check::VideoError);
+        for (const std::string local : {
+                 "ERROR: Could not copy Chrome cookie database. See  https://github.com/yt-dlp/yt-dlp/issues/7271  for more info",
+                 "ERROR: Failed to decrypt with DPAPI. See  https://github.com/yt-dlp/yt-dlp/issues/10927  for more info",
+                 "FileNotFoundError: could not find firefox cookies database in 'a.default'",
+                 "sqlite3.OperationalError: database is locked",
+                 "ERROR: [vimeo] 1: Video unavailable",
+                 ""}) {
+            TEST_CHECK(check(local) == Check::Unreadable);
+        }
+    }
+
+    std::cout << "[PASS] TestRound87OneVideoKeepsTheLogin\n";
+}
+
 int main(int argc, char** argv) {
     int child_exit_code = 0;
     if (TryHandleChildMode(argc, argv, child_exit_code)) {
@@ -19003,6 +21300,12 @@ int main(int argc, char** argv) {
     RUN_TEST(TestRound79InlineIcyTitles);
     RUN_TEST(TestRound80LiveBurstSkipped);
     RUN_TEST(TestRound81LiveStreamNames);
+    RUN_TEST(TestRound82BrowserLoginWithoutRestart);
+    RUN_TEST(TestRound83ChannelResumesAfterLogin);
+    RUN_TEST(TestRound84CompleteFirefoxLogin);
+    RUN_TEST(TestRound85LoginChangeCallback);
+    RUN_TEST(TestRound86ChunkedMediaDownload);
+    RUN_TEST(TestRound87OneVideoKeepsTheLogin);
     g_tests_done.store(true, std::memory_order_release);
     if (watchdog_thread.joinable()) watchdog_thread.join();
     std::cout << "All core unit tests passed!\n";

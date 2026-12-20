@@ -38,7 +38,7 @@ Modular guides and exhaustive API documentation are available in the [`docs/`](d
 | **[🔊 Playback, Hooking & Spatial Audio](docs/playback-and-spatial.md)** | `SA_PlayAudioStreamForPlayer` vs. `SA_PlayAudioStream`, radius time sync, live streams, volume, pause, and 3D entity attachment. |
 | **[🔎 Music Search & Synced Channels](docs/search-and-channels.md)** | Asynchronous `SA_SearchAudioStream` dialog workflows and synchronized multi-player radio stations with passwords, creator lifecycle, and queues. |
 | **[⚙️ Architecture, Transcoding & Caching](docs/architecture-and-caching.md)** | Internal C++20 worker pool, embedded codecs, HLS/MPEG-TS live decoding, LRU RAM cache, and ~30s ring buffers. |
-| **[📚 Complete API Reference](docs/api-reference.md)** | Exhaustive reference for all 91 `SA_*` natives, hooked vanilla natives, 20 callbacks, enums, constants, and helpers (plus optional `audio.normalize_volume` equalization for transcoded/proxy streams and live broadcasts, excluding direct passthrough). |
+| **[📚 Complete API Reference](docs/api-reference.md)** | Exhaustive reference for all 96 `SA_*` natives, hooked vanilla natives, 22 callbacks, enums, constants, and helpers (plus optional `audio.normalize_volume` equalization for transcoded/proxy streams and live broadcasts, excluding direct passthrough). |
 | **[⚠️ Important Notes](#important-notes)** | Extractor (`yt-dlp`) dependency notice, server owner content responsibility, and non-affiliation disclaimer. |
 
 ---
@@ -97,13 +97,13 @@ CMD:zone(playerid, params[])
 }
 ```
 
-See [`FS_SampAudioStream_Demo.pwn`](FS_SampAudioStream_Demo.pwn) for a complete plug-and-play English showcase filterscript (`/audiomenu` / `/sa`) demonstrating all 91 `SA_*` natives, hooked vanilla functions, player mute/source tracking, global pause, stream listing/stats, playlist import, seeking, queue item moving, listener skip voting, previous-track history, live radio text inspection/overrides, boombox/vehicle attachment, volume/position/distance controls, local music library browsing, channel playlist mode, sound effects, on-screen stream text toggle, persistent or temporary channels, and synchronized radio channels.
+See [`FS_SampAudioStream_Demo.pwn`](FS_SampAudioStream_Demo.pwn) for a complete plug-and-play English showcase filterscript (`/audiomenu` / `/sa`) demonstrating all 96 `SA_*` natives, hooked vanilla functions, player mute/source tracking, global pause, stream listing/stats, playlist import, seeking, queue item moving, listener skip voting, previous-track history, live radio text inspection/overrides, boombox/vehicle attachment, volume/position/distance controls, local music library browsing, channel playlist mode, sound effects, on-screen stream text toggle, persistent or temporary channels, and synchronized radio channels.
 
 ---
 
 ## Complete API Reference
 
-All 91 `SA_*` natives, hooked vanilla functions, 20 callbacks, constants, and enums are documented with signatures and examples in **[`docs/api-reference.md`](docs/api-reference.md)**:
+All 96 `SA_*` natives, hooked vanilla functions, 22 callbacks, constants, and enums are documented with signatures and examples in **[`docs/api-reference.md`](docs/api-reference.md)**:
 
 * **[Playback & Control](docs/api-reference.md#1-playback--control-natives):** `SA_PlayAudioStreamForPlayer`, `SA_PlayAudioStream`, `SA_StopAudioStreamForPlayer`, `SA_StopAudioStream`, `SA_PauseAudioStreamForPlayer`, `SA_PauseAudioStream`, `SA_SeekAudioStream`, `SA_SetPlayerAudioStreamMuted`, `SA_IsPlayerAudioStreamMuted`, `SA_SetPlayerAudioStreamGroupMuted`, `SA_IsPlayerAudioStreamGroupMuted`, `SA_GetPlayerAudioStreamSource`, `SA_SetPlayerAudioStreamVolume`, `SA_SetAudioStreamVolume`, `SA_SetPlayerAudioStreamDistance`, `SA_SetAudioStreamDistance`, `SA_SetPlayerAudioStreamPos`, `SA_SetAudioStreamPos`
 * **[Spatial & Entity Attachment](docs/api-reference.md#2-spatial--attachment-natives):** `SA_AttachAudioStreamToPlayer`, `SA_AttachAudioStreamToVehicle`
@@ -111,14 +111,14 @@ All 91 `SA_*` natives, hooked vanilla functions, 20 callbacks, constants, and en
 * **[Synchronized Radio Channels](docs/api-reference.md#4-synchronized-radio-channel-natives):** `SA_CreateAudioStreamChannel`, `SA_DestroyAudioStreamChannel`, `SA_SetAudioStreamChannelName`, `SA_GetAudioStreamChannelLiveTitle`, `SA_SetAudioStreamChannelLiveTitle`, `SA_PlayChannelAudioStream`, `SA_QueueChannelAudioStream`, `SA_QueueChannelAudioStreamPlaylist`, `SA_SeekChannelAudioStream`, `SA_RemoveAudioStreamChannelQueue`, `SA_InsertAudioStreamChannelQueue`, `SA_ReplaceAudioStreamChannelQueue`, `SA_MoveAudioStreamChannelQueue`, `SA_ShuffleAudioStreamChannelQueue`, `SA_SkipChannelAudioStream`, `SA_StopChannelAudioStream`, `SA_PauseChannelAudioStream`, `SA_SetChannelAudioStreamVolume`, `SA_SetAudioStreamChannelLoop`, `SA_GetAudioStreamChannelLoop`, `SA_SetAudioStreamChannelPos`, `SA_ClearAudioStreamChannelPos`, `SA_SetAudioStreamChannelGroup`, `SA_GetAudioStreamChannelGroup`, `SA_AttachAudioStreamChannelToPlayer`, `SA_AttachAudioStreamChannelToVehicle`, `SA_JoinAudioStreamChannel`, `SA_LeaveAudioStreamChannel`, `SA_IsPlayerInAudioStreamChannel`, `SA_GetPlayerAudioStreamChannel`, `SA_SetAudioStreamChannelPass`, `SA_CheckAudioStreamChannelPass`, `SA_SetAudioStreamChannelCreator`, `SA_SetAudioStreamChannelDestroy`, `SA_GetAudioStreamChannelDestroy`, `SA_SetAudioStreamChannelIdleSuspend`, `SA_GetAudioStreamChannelIdleSuspend`, `SA_GetAudioStreamChannelCount`, `SA_GetAudioStreamChannelID`, `SA_GetAudioStreamChannelInfo`, `SA_GetAudioStreamChannelTrack`, `SA_GetAudioStreamChannelElapsed`, `SA_GetAudioStreamChannelListener`, `SA_GetAudioStreamChannelQueue`, `SA_GetAudioStreamChannelQueueLabel`, `SA_SetAudioStreamChannelQueueLabel`, `SA_SetAudioStreamChannelDescription`, `SA_GetAudioStreamChannelDescription`, `SA_SetAudioStreamChannelQueueDescription`, `SA_GetAudioStreamChannelQueueDescription`, `SA_GetAudioStreamChannelTrackDescription`, `SA_FindAudioStreamChannelQueue`, `SA_ClearAudioStreamChannelQueue`
 * **[Diagnostics & Metadata](docs/api-reference.md#5-diagnostics--metadata-natives):** `SA_GetPlayerAudioStreamID`, `SA_GetAudioStreamCount`, `SA_GetAudioStreamID`, `SA_GetAudioStreamOwner`, `SA_GetAudioStreamElapsed`, `SA_GetAudioStreamURL`, `SA_GetAudioStreamStats`, `SA_GetAudioStreamInfo`, `SA_GetAudioStreamLiveTitle`, `SA_SetAudioStreamLiveTitle`, `SA_IsAudioStreamExtractorReady`, `SA_GetAudioStreamHttpPort`
 * **[Hooked Vanilla Natives](docs/api-reference.md#6-hooked-vanilla-sa-mp-natives):** `PlayAudioStreamForPlayer`, `StopAudioStreamForPlayer`
-* **[Callbacks](docs/api-reference.md#7-callbacks):** `OnAudioStreamProcessing`, `OnAudioStreamWaiting`, `OnAudioStreamReady`, `OnAudioStreamStart`, `OnAudioStreamFinished`, `OnAudioStreamError`, `OnAudioStreamLiveTitleChange`, `OnPlayerAudioStreamSourceChange`, `OnPlayerAudioStreamNoConnect`, `OnAudioStreamSearchResults`, `OnAudioStreamSearchResultItem`, `OnAudioStreamChannelDestroyed`, `OnAudioStreamChannelTrackWaiting`, `OnAudioStreamChannelTrackStart`, `OnAudioStreamChannelQueueEnd`, `OnAudioStreamChannelError`, `OnAudioStreamChannelRestored`, `OnAudioStreamChannelPlaylistQueued`, `OnAudioStreamChannelLiveTitleChange`
+* **[Callbacks](docs/api-reference.md#7-callbacks):** `OnAudioStreamProcessing`, `OnAudioStreamWaiting`, `OnAudioStreamReady`, `OnAudioStreamStart`, `OnAudioStreamFinished`, `OnAudioStreamError`, `OnAudioStreamLiveTitleChange`, `OnPlayerAudioStreamSourceChange`, `OnPlayerAudioStreamNoConnect`, `OnAudioStreamSearchResults`, `OnAudioStreamSearchResultItem`, `OnAudioStreamChannelDestroyed`, `OnAudioStreamChannelTrackWaiting`, `OnAudioStreamChannelTrackStart`, `OnAudioStreamChannelQueueEnd`, `OnAudioStreamChannelError`, `OnAudioStreamChannelReconnecting`, `OnAudioStreamChannelRestored`, `OnAudioStreamChannelPlaylistQueued`, `OnAudioStreamChannelLiveTitleChange`, `OnAudioStreamChannelLabelChange`, `OnAudioStreamLoginChange`
 
 ---
 
 ## Building from Source
 
 ### Prerequisites
-* **CMake 3.20+** and **Git** (dependencies `nlohmann_json`, `asio`, `ogg`, `opus`, `fdk-aac`, `mp3lame_static`, `dr_libs`, and `stb` are fetched automatically via CMake `FetchContent`)
+* **CMake 3.20+** and **Git** (dependencies `nlohmann_json`, `asio`, `ogg`, `opus`, `fdk-aac`, `mp3lame_static`, `dr_libs`, `stb`, and `sqlite3` are fetched automatically via CMake `FetchContent`)
 * **Windows:** Visual Studio 2022 (Desktop C++ workload)
 * **Linux:** GCC 10+ / Clang with `gcc-multilib g++-multilib` (for `-m32` x86 builds)
 * **SDKs in `deps/`:**
@@ -148,6 +148,25 @@ ctest --test-dir build -R core_tests --output-on-failure
 
 <details>
 <summary>Show the version history</summary>
+
+### 2.6.0 — 20/12/2026
+- **New Browser Logins Without a Restart**:
+  - When YouTube blocks the server and no browser has a valid login, signing in to YouTube in the browser now takes effect on the next blocked video, in about a minute. The plugin used to ignore the browsers for 30 minutes after a failed check, so a new login needed a server restart. It now retries early, at most once per minute, only the browser profiles whose cookies changed.
+- **Channels Come Back After a Missing Login**:
+  - A playlist channel that stopped because YouTube asked for a login used to forget its track, so it stayed silent even after a restart until someone played something. It now keeps the first refused track and its position, and tries again when a player joins the channel (at most once per minute) or after a server restart. Channels stopped by broken links or by age-restricted videos still stay stopped.
+- **Firefox Logins Work While Firefox Is Open**:
+  - Firefox keeps recent cookies in a separate file (`cookies.sqlite-wal`) that `yt-dlp` does not read, so a new login could stay unnoticed until Firefox was closed. The plugin now gives `yt-dlp` a temporary, complete copy of the profile's cookies, deleted right after use, and notices logins that only changed that file. The Firefox profile is never modified. This adds SQLite to the plugin (no new files to install).
+- **New Callback for the YouTube Login**:
+  - `OnAudioStreamLoginChange(bool:working, const source[])` fires once when YouTube asks for a login and none works, and once when the login is back, so scripts can warn the staff. Age-restricted videos do not fire it.
+- **One Video No Longer Stops YouTube**:
+  - When YouTube blocks the server, a removed, private or age-restricted video could make the plugin give up a working browser login, so every YouTube song failed for up to 30 minutes. With `cookies.txt`, an age-restricted video stopped YouTube until the file was replaced or the server restarted. The login now stays in use, the player gets the real error of that video, and `OnAudioStreamLoginChange` no longer reports a lost login in these cases. A network error while a Firefox login is checked no longer counts as a refused login either.
+- **No More Pauses on Slow YouTube Downloads**:
+  - YouTube limits a request for a whole file to about twice the playback speed, so a small dip in the server's connection made a song pause every few seconds. Files that `yt-dlp` marks for download in pieces (YouTube does) are now downloaded in pieces of up to `2 MB`, as `yt-dlp` does, which YouTube serves at full speed. Starting in the middle of a song is also much faster. A connection that fails before a piece starts is tried again after `0.5` s and `1.5` s, like the first request of a song. Other files are downloaded as before.
+- **Demo Filterscript Updated to 2.6.0 (`FS_SampAudioStream_Demo.pwn`)**:
+  - `OnAudioStreamLoginChange` warns the RCON admins in game and logs when the YouTube login stops working and when it is back.
+- **Maintenance Automation** (repository only):
+  - The weekly check opens a Deno / QuickJS-ng pull request only when the latest `yt-dlp` requires a newer runtime than the plugin ships, marked as urgent; a newer runtime that is not required is only printed in the run log. It fails with a clear message if `yt-dlp` changes how it declares that minimum.
+  - The unit tests may run for up to `600` s in the Build and Release workflows, since the YouTube login tests made the suite longer.
 
 ### 2.5.1 — 11/12/2026
 - **Live Radios Stay Near the Live Edge**:

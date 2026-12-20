@@ -75,7 +75,25 @@ FetchContent_Declare(
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
-FetchContent_MakeAvailable(nlohmann_json ogg opus fdk-aac dr_libs stb)
+# 9. SQLite (official amalgamation, pinned archive + the SHA3-256 published on sqlite.org/download.html)
+FetchContent_Declare(
+    sqlite3
+    URL https://sqlite.org/2026/sqlite-amalgamation-3550000.zip
+    URL_HASH SHA3_256=d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+
+FetchContent_MakeAvailable(nlohmann_json ogg opus fdk-aac dr_libs stb sqlite3)
+
+# Never exported: the open.mp server loads its own SQLite in the same process.
+add_library(sqlite3_static STATIC "${sqlite3_SOURCE_DIR}/sqlite3.c")
+target_compile_definitions(sqlite3_static PRIVATE
+    SQLITE_OMIT_LOAD_EXTENSION
+    SQLITE_DQS=0
+    SQLITE_THREADSAFE=1
+)
+target_include_directories(sqlite3_static PUBLIC "${sqlite3_SOURCE_DIR}")
+set_property(TARGET sqlite3_static PROPERTY POSITION_INDEPENDENT_CODE ON)
 
 # fdk-aac 3.x also defines the xHE-AAC encoder library, which the plugin does not use
 if(TARGET fdk-xhe-aac)

@@ -107,7 +107,7 @@ jobs:
         run: cmake --build build --config Release --parallel
 
       - name: Run Unit Tests
-        run: ctest --test-dir build -C Release -R core_tests --output-on-failure -V --timeout 300
+        run: ctest --test-dir build -C Release -R core_tests --output-on-failure -V --timeout 600
 
       - name: Prepare Package
         shell: pwsh
@@ -203,7 +203,7 @@ jobs:
             cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=cmake/linux-x86.cmake
             cmake --build build --parallel
             set -o pipefail
-            timeout -s INT --kill-after=30 300 gdb --return-child-result -q -batch \
+            timeout -s INT --kill-after=30 600 gdb --return-child-result -q -batch \
               -ex "set pagination off" -ex "handle SIGPIPE nostop noprint pass" \
               -ex run -ex "thread apply all bt" -ex "info threads" \
               --args ./build/sampaudiostream_tests | tee /tmp/test.log

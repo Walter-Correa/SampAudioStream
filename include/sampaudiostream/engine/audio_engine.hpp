@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -216,6 +217,19 @@ struct SyncChannel {
     std::string live_title;
     LiveTitlePollState live_poll{};
     std::int32_t consecutive_errors{0};
+    // Playlist channel stopped because YouTube asks for a login: the first track refused in that run of failures.
+    // It is saved as if it were playing, so a restart resumes it, and a player joining the channel retries it.
+    struct AuthResumePoint {
+        ChannelQueueEntry entry;
+        std::int32_t playlist_pos{-1};
+        bool from_queue{false};
+        std::int32_t playlist_resume_pos{-1};
+    };
+    std::int32_t auth_errors{0}; // Login failures among consecutive_errors
+    AuthResumePoint first_auth_error;
+    std::optional<AuthResumePoint> auth_resume;
+    bool auth_resume_requested{false};
+    std::chrono::steady_clock::time_point auth_resume_due{};
     bool playlist_import_in_flight{false};
     // Next track waiting to be pre-resolved close to the end of the current one (main thread decides when).
     std::string preresolve_pending_url;
@@ -499,6 +513,7 @@ public:
     const std::string& GetPawnTextEncoding() const { return config_.pawn_text_encoding; }
     StreamResolver& ResolverForTesting() { return resolver_; }
     BinaryManager& BinariesForTesting() { return binary_manager_; }
+    void SetAuthResumeIntervalMsForTesting(std::int32_t ms) { auth_resume_interval_ms_.store(ms); }
     void SetConnectTimeoutWarningMsForTesting(std::int64_t timeout_ms) {
         connect_warn_timeout_ms_.store(timeout_ms, std::memory_order_relaxed);
     }
@@ -547,7 +562,9 @@ private:
         const std::shared_ptr<SyncChannel>& channel,
         const std::shared_ptr<ChannelRunState>& run,
         ErrorCode err_code,
-        const std::string& err_msg);
+        const std::string& err_msg,
+        bool age_restricted = false);
+    bool SaveAuthResumePointLocked(SyncChannel& ch);
     bool TryScheduleChannelReconnectLocked(
         const std::shared_ptr<SyncChannel>& channel,
         ErrorCode err_code,
@@ -714,6 +731,7 @@ private:
     void ResumeRestoredChannelsInTick();
     void SuspendIdleChannelsInTick();
     void DispatchPendingRestoredCallbacks();
+    void DispatchLoginChanges();
 
     IPlatformHost& host_;
     PluginConfig config_;
@@ -775,6 +793,8 @@ private:
     std::vector<PendingDelayedChannelStart> pending_delayed_channel_starts_;
     std::unordered_map<PlayerId, PendingClientConnectCheck> pending_connect_checks_;
     std::atomic<std::int64_t> connect_warn_timeout_ms_{15000};
+    // A channel stopped for lack of a login is retried for a new listener at most once per this interval.
+    std::atomic<std::int32_t> auth_resume_interval_ms_{60000};
     bool no_connect_warned_once_{false};
     std::chrono::steady_clock::time_point last_no_connect_warn_{};
 
