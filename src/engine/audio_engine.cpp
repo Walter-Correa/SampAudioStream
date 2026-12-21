@@ -1248,6 +1248,7 @@ void AudioEngine::Tick() {
     ProcessPendingPreResolves(now);
     ProcessPendingCompletions(now);
     UpdatePlayerSounds(now);
+    RepeatClientStops(now);
     auto poll_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_disconnect_poll_).count();
     if (!host_.TracksDisconnectEvents()) {
         CheckDisconnectedPlayers();
@@ -1281,6 +1282,7 @@ void AudioEngine::Tick() {
         last_spatial_update_ = now;
         UpdateSpatialStreams();
     }
+    FlushClientCommands();
 }
 
 void AudioEngine::DetachSessionFromArbitrationLocked(
@@ -1737,6 +1739,13 @@ void AudioEngine::OnPlayerNameChanged(PlayerId player_id, const std::string& new
 }
 
 void AudioEngine::OnPlayerDisconnect(PlayerId player_id) {
+    {
+        std::lock_guard<std::mutex> lock(client_cmd_mutex_);
+        last_client_play_.erase(player_id);
+        client_stop_repeats_.erase(player_id);
+        pending_client_cmds_.erase(player_id);
+        client_playing_.erase(player_id);
+    }
     std::shared_ptr<ActiveStreamSession> old_personal;
     std::shared_ptr<AudioStreamBuffer> old_buf;
     bool search_cancelled = false;
@@ -2285,6 +2294,9 @@ void AudioEngine::ReconcilePlayerLocked(
                         }
                         break;
                     }
+                    if (st == StreamState::Stopped && ch.idle_suspended && ch.restore_wanted && !ch.restore_retry_blocked) {
+                        break; // Suspended while idle, it resumes on the next tick for this listener: nothing else plays meanwhile
+                    }
                 }
             }
         } else if (tier == AudioSourcePriority::Global) {
@@ -2516,15 +2528,20 @@ void AudioEngine::ReconcilePlayerLocked(
 }
 
 void AudioEngine::ApplyPlayerAudioCommands(const std::vector<PlayerAudioCommand>& cmds) {
+    const bool batch = host_.BatchesClientCommands();
     for (const auto& cmd : cmds) {
         if (!cmd.send || !host_.IsPlayerConnected(cmd.player_id)) {
             continue;
         }
-        if (cmd.play) {
-            host_.SendPlayAudioStream(cmd.player_id, cmd.url, cmd.position, cmd.distance, cmd.use_position);
-        } else {
-            host_.SendStopAudioStream(cmd.player_id);
+        if (batch) {
+            std::lock_guard<std::mutex> lock(client_cmd_mutex_);
+            if (pending_client_cmds_.find(cmd.player_id) == pending_client_cmds_.end()) {
+                pending_client_order_.push_back(cmd.player_id);
+            }
+            pending_client_cmds_[cmd.player_id] = cmd;
+            continue;
         }
+        SendClientCommand(cmd);
     }
     if (shutting_down_.load()) {
         return;
@@ -2545,6 +2562,114 @@ void AudioEngine::ApplyPlayerAudioCommands(const std::vector<PlayerAudioCommand>
                     sid
                 });
             });
+        }
+    }
+}
+
+void AudioEngine::SendClientCommand(const PlayerAudioCommand& cmd) {
+    const auto now = std::chrono::steady_clock::now();
+    if (cmd.play) {
+        host_.SendPlayAudioStream(cmd.player_id, cmd.url, cmd.position, cmd.distance, cmd.use_position);
+    } else {
+        host_.SendStopAudioStream(cmd.player_id);
+    }
+    std::lock_guard<std::mutex> lock(client_cmd_mutex_);
+    client_playing_[cmd.player_id] = cmd.play;
+    if (cmd.play) {
+        last_client_play_[cmd.player_id] = now;
+        client_stop_repeats_.erase(cmd.player_id);
+        return;
+    }
+    auto it = last_client_play_.find(cmd.player_id);
+    if (it == last_client_play_.end()) {
+        return;
+    }
+    const bool recent = now - it->second <= std::chrono::milliseconds(client_stop_window_ms_);
+    last_client_play_.erase(it);
+    // Without the hooks a script may play audio the engine never sees, which a repeated stop would cut.
+    if (recent && config_.hook_native_audio) {
+        client_stop_repeats_[cmd.player_id] = ClientStopRepeat{now, 0};
+    }
+}
+
+void AudioEngine::SendClientStopNow(PlayerId player_id) {
+    {
+        std::lock_guard<std::mutex> lock(client_cmd_mutex_);
+        pending_client_cmds_.erase(player_id);
+    }
+    PlayerAudioCommand cmd;
+    cmd.player_id = player_id;
+    cmd.play = false;
+    SendClientCommand(cmd);
+}
+
+void AudioEngine::NoteNativeClientPlay(PlayerId player_id) {
+    std::lock_guard<std::mutex> lock(client_cmd_mutex_);
+    pending_client_cmds_.erase(player_id); // The native just sent a newer command than anything held for this tick
+    client_playing_[player_id] = true;
+    last_client_play_[player_id] = std::chrono::steady_clock::now();
+    client_stop_repeats_.erase(player_id);
+}
+
+void AudioEngine::FlushClientCommands() {
+    std::vector<PlayerAudioCommand> out;
+    {
+        std::lock_guard<std::mutex> lock(client_cmd_mutex_);
+        if (pending_client_order_.empty()) {
+            return;
+        }
+        for (PlayerId pid : pending_client_order_) {
+            auto it = pending_client_cmds_.find(pid);
+            if (it == pending_client_cmds_.end()) continue;
+            auto known = client_playing_.find(pid);
+            if (!it->second.play && known != client_playing_.end() && !known->second) {
+                continue; // Started and stopped inside this tick: the client never heard of it
+            }
+            out.push_back(std::move(it->second));
+        }
+        pending_client_cmds_.clear();
+        pending_client_order_.clear();
+    }
+    for (const auto& cmd : out) {
+        if (host_.IsPlayerConnected(cmd.player_id)) {
+            SendClientCommand(cmd);
+        }
+    }
+}
+
+void AudioEngine::RepeatClientStops(std::chrono::steady_clock::time_point now) {
+    std::vector<PlayerId> due;
+    {
+        std::lock_guard<std::mutex> lock(client_cmd_mutex_);
+        for (auto it = client_stop_repeats_.begin(); it != client_stop_repeats_.end();) {
+            ClientStopRepeat& rep = it->second;
+            if (pending_client_cmds_.find(it->first) != pending_client_cmds_.end() ||
+                now - rep.stopped_at < std::chrono::milliseconds(client_stop_repeat_ms_[rep.sent])) {
+                ++it;
+                continue;
+            }
+            due.push_back(it->first);
+            if (++rep.sent >= client_stop_repeat_ms_.size()) {
+                it = client_stop_repeats_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (due.empty()) {
+        return;
+    }
+    {
+        // Only while the engine still wants the client silent.
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        due.erase(std::remove_if(due.begin(), due.end(), [this](PlayerId pid) {
+            auto ait = player_arbitration_.find(pid);
+            return ait != player_arbitration_.end() && ait->second.client_source_kind != AudioSourcePriority::None;
+        }), due.end());
+    }
+    for (PlayerId pid : due) {
+        if (host_.IsPlayerConnected(pid)) {
+            host_.SendStopAudioStream(pid);
         }
     }
 }
@@ -2787,7 +2912,13 @@ bool AudioEngine::DeferNativePassthroughForSound(PlayerId player_id, const std::
     if (!initialized_.load() || shutting_down_.load() || player_id < 0 || url.empty()) {
         return false;
     }
-    if (!HasActivePlayerSound(player_id)) {
+    bool silenced = false;
+    {
+        // Also while personal audio is muted: the link then plays only after the unmute.
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        silenced = IsPersonalAudioSilencedLocked(player_id);
+    }
+    if (!silenced) {
         return false;
     }
     RegisterNativePassthroughSessionImpl(player_id, url, options, true);
@@ -2822,6 +2953,9 @@ void AudioEngine::RegisterNativePassthroughSessionImpl(
     session->ready.store(true);
     session->state.store(StreamState::Playing);
     session->active_listeners.insert(player_id);
+    if (!deferred) {
+        NoteNativeClientPlay(player_id); // The hook already sent this stream with the server's own native
+    }
 
     std::shared_ptr<ActiveStreamSession> old_personal;
     std::shared_ptr<AudioStreamBuffer> old_buf;
@@ -2855,6 +2989,8 @@ void AudioEngine::RegisterNativePassthroughSessionImpl(
             arb.client_options_version = session->options_version;
             arb.client_distance = session->options.distance;
             arb.client_url = url;
+            // A source with a higher priority, or a link outside its range, takes over again right away.
+            ReconcilePlayerLocked(player_id, nullptr, cmds);
         }
     }
     ApplyPlayerAudioCommands(cmds);
@@ -3700,7 +3836,7 @@ void AudioEngine::StartStreamWorker(std::shared_ptr<ActiveStreamSession> session
             ErrorCode err_code = resolved.error;
             std::string err_msg = resolved.error_message;
             MainThreadDispatcher::Instance().Post([this, session, alive, err_code, err_msg]() {
-                if (!alive->load() || shutting_down_.load()) return;
+                if (!alive->load() || shutting_down_.load() || session->cancel_flag.load()) return;
                 DispatchAudioCallback("OnAudioStreamError", {
                     session->owner_player_id,
                     session->id,
@@ -3927,7 +4063,7 @@ void AudioEngine::CompleteResolvedStreamStart(
                 "Cannot deliver proxied stream URL to remote player: public IPv4 detection failed; configure 'public_ip'.");
         }
         dispatch_main([this, session, alive]() {
-            if (!alive->load() || shutting_down_.load()) return;
+            if (!alive->load() || shutting_down_.load() || session->cancel_flag.load()) return;
             DispatchAudioCallback("OnAudioStreamError", {
                 session->owner_player_id,
                 session->id,
@@ -4485,7 +4621,7 @@ bool AudioEngine::StopAudioStreamForPlayer(PlayerId player_id, bool send_stop) {
 
     if (untracked_stop) {
         if (send_stop && host_.IsPlayerConnected(player_id)) {
-            host_.SendStopAudioStream(player_id);
+            SendClientStopNow(player_id);
         }
         return false;
     }
@@ -7972,6 +8108,7 @@ bool AudioEngine::SetPlayerAudioStreamMuted(PlayerId player_id, bool mute, bool 
     }
 
     std::vector<PlayerAudioCommand> cmds;
+    std::string released_sound_token;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         auto& arb = player_arbitration_[player_id];
@@ -7979,6 +8116,14 @@ bool AudioEngine::SetPlayerAudioStreamMuted(PlayerId player_id, bool mute, bool 
         const bool now_personal_muted = mute && include_personal;
         if (!was_personal_muted && now_personal_muted) {
             arb.personal_muted_since = std::chrono::steady_clock::now();
+        }
+        if (mute && include_personal) {
+            // A sound cut by the mute is over: it is not sent again, cut short, after the unmute.
+            auto snd = player_sounds_.find(player_id);
+            if (snd != player_sounds_.end()) {
+                released_sound_token = snd->second.token;
+                player_sounds_.erase(snd);
+            }
         }
         if (mute && include_personal && arb.personal_stream_id != INVALID_STREAM_ID) {
             auto sit = streams_.find(arb.personal_stream_id);
@@ -7997,6 +8142,9 @@ bool AudioEngine::SetPlayerAudioStreamMuted(PlayerId player_id, bool mute, bool 
             ExtendPendingPersonalCompletionLocked(player_id, std::chrono::steady_clock::now() - arb.personal_muted_since);
         }
         ReconcilePlayerLocked(player_id, nullptr, cmds);
+    }
+    if (!released_sound_token.empty()) {
+        http_server_.UnregisterFileEndpoint(released_sound_token);
     }
     ApplyPlayerAudioCommands(cmds);
     return true;

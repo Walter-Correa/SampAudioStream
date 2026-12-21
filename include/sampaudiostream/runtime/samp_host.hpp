@@ -41,6 +41,7 @@ public:
 
     bool TracksDisconnectEvents() const override { return disconnect_event_seen_.load(); }
     bool TracksGameModeLifecycle() const override { return true; }
+    bool BatchesClientCommands() const override { return true; }
     void OnDisconnectHookObserved() override { disconnect_event_seen_.store(true); }
 
     bool IsPlayerConnected(PlayerId player_id) const override;

@@ -142,12 +142,28 @@ cmake --build build --parallel
 ctest --test-dir build -R core_tests --output-on-failure
 ```
 
+To run only some tests, set `SAS_TEST_FILTER` to a comma-separated list of parts of their names (for example `SAS_TEST_FILTER=TestRound88 ./build/sampaudiostream_tests`). Without it, every test runs.
+
 ---
 
 ## Version history
 
 <details>
 <summary>Show the version history</summary>
+
+### Unreleased
+- **Stopped Audio No Longer Keeps Playing**:
+  - The SA-MP client ignores a stop that arrives while it is still connecting to the stream sent just before it, and then plays that stream anyway. This happened, for example, when a player left a channel next to a car with speakers on and was muted right after: the car's music kept playing even though the server had stopped it. A stop sent within `10` s of a play is now sent again after `1.5`, `5` and `10` s, while the player should still hear nothing and unless something new was sent in between.
+- **One Command per Player and Tick**:
+  - Scripts often change a player's audio several times in one callback (leave a channel, stop a stream, join another). Each change used to reach the client at once, so it could get a play immediately followed by a stop or another play, and the client could keep the wrong one or play both. Commands are now held until the end of the server tick and only the last one per player is sent. Something started and stopped inside the same tick never reaches the client.
+- **Fewer Leftover Sounds and Streams**:
+  - `StopAudioStreamForPlayer` (hooked native and include) now leaves the channel before stopping the personal stream, so a player in a channel no longer gets the channel and then a stop.
+  - Muting personal audio (`SA_SetPlayerAudioStreamMuted(playerid, true, true)`) now ends a sound that is playing; it used to start again, cut short, after the unmute.
+  - A stream played with the plain `PlayAudioStreamForPlayer` by a script without the include now waits while personal audio is muted, and gives way at once to a source with a higher priority or when the player is outside its range.
+  - Joining a channel suspended for being idle no longer plays a nearby speaker or boombox for a moment before the channel comes back.
+  - `OnAudioStreamError` no longer fires for a stream the script already replaced or stopped.
+- **Running Only Some Tests**:
+  - `SAS_TEST_FILTER` runs only the tests whose names contain one of its comma-separated parts, so the suite can be split into parts that run at the same time. Without it, every test runs, as before.
 
 ### 2.6.0 — 20/12/2026
 - **New Browser Logins Without a Restart**:

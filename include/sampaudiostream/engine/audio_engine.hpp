@@ -514,6 +514,11 @@ public:
     StreamResolver& ResolverForTesting() { return resolver_; }
     BinaryManager& BinariesForTesting() { return binary_manager_; }
     void SetAuthResumeIntervalMsForTesting(std::int32_t ms) { auth_resume_interval_ms_.store(ms); }
+    void SetClientStopRepeatMsForTesting(std::int32_t window_ms, std::int32_t first_ms, std::int32_t second_ms, std::int32_t third_ms) {
+        std::lock_guard<std::mutex> lock(client_cmd_mutex_);
+        client_stop_window_ms_ = window_ms;
+        client_stop_repeat_ms_ = {first_ms, second_ms, third_ms};
+    }
     void SetConnectTimeoutWarningMsForTesting(std::int64_t timeout_ms) {
         connect_warn_timeout_ms_.store(timeout_ms, std::memory_order_relaxed);
     }
@@ -643,6 +648,11 @@ private:
         std::int64_t& out_duration_ms,
         std::string& out_error);
     void UpdatePlayerSounds(std::chrono::steady_clock::time_point now);
+    void SendClientCommand(const PlayerAudioCommand& cmd);
+    void SendClientStopNow(PlayerId player_id);
+    void NoteNativeClientPlay(PlayerId player_id);
+    void FlushClientCommands();
+    void RepeatClientStops(std::chrono::steady_clock::time_point now);
     void RegisterNativePassthroughSessionImpl(
         PlayerId player_id,
         const std::string& url,
@@ -795,6 +805,23 @@ private:
     std::atomic<std::int64_t> connect_warn_timeout_ms_{15000};
     // A channel stopped for lack of a login is retried for a new listener at most once per this interval.
     std::atomic<std::int32_t> auth_resume_interval_ms_{60000};
+    // The SA-MP client drops a StopAudioStream that arrives while it is still connecting to the stream sent just
+    // before it, and then plays that stream anyway. A stop sent this soon after a play is sent again later, as
+    // long as nothing new was sent to the player in between.
+    struct ClientStopRepeat {
+        std::chrono::steady_clock::time_point stopped_at;
+        std::size_t sent{0};
+    };
+    mutable std::mutex client_cmd_mutex_;
+    std::unordered_map<PlayerId, std::chrono::steady_clock::time_point> last_client_play_;
+    std::unordered_map<PlayerId, ClientStopRepeat> client_stop_repeats_;
+    std::int32_t client_stop_window_ms_{10000};
+    std::array<std::int32_t, 3> client_stop_repeat_ms_{1500, 5000, 10000};
+    // Commands held until the end of the tick (only the last one per player), see BatchesClientCommands.
+    std::unordered_map<PlayerId, PlayerAudioCommand> pending_client_cmds_;
+    std::vector<PlayerId> pending_client_order_;
+    // What the last command that reached each client was: true = a play, false = a stop.
+    std::unordered_map<PlayerId, bool> client_playing_;
     bool no_connect_warned_once_{false};
     std::chrono::steady_clock::time_point last_no_connect_warn_{};
 

@@ -87,6 +87,7 @@ native SA_SetPlayerAudioStreamMuted(playerid, bool:mute, bool:include_personal =
 Mutes (`true`) or unmutes (`false`) audio stream delivery for `playerid` without removing channel subscriptions, range listener entries, or active sessions.
 * When `include_personal == false` (default), channel, range-channel, and global streams are muted while personal streams for `playerid` continue playing.
 * When `include_personal == true`, personal streams are also silenced (without cancelling passthrough sessions): transcoded personal streams resume at `resync_offset` when unmuted, whereas passthrough personal streams re-dispatch the direct link (live radios resume live; direct files restart from the beginning).
+* A sound (`SA_PlayAudioStreamSoundForPlayer`) playing when `include_personal == true` is muted ends there; it is not sent again after the unmute.
 * Mute state lasts until disconnect (preserved across GMX) and is not saved to disk.
 * **Returns:** `1` on success, `0` if `playerid` is not connected.
 

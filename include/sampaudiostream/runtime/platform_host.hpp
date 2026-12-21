@@ -32,6 +32,9 @@ public:
     virtual bool TracksDisconnectEvents() const { return false; }
     virtual bool UsesComponentLifecycleEvents() const { return false; }
     virtual bool TracksGameModeLifecycle() const { return false; }
+    // True when the server ticks the engine: client commands are then held until the end of the tick and only the
+    // last one per player is sent, so quick changes inside one tick never reach the client as Play/Stop pairs.
+    virtual bool BatchesClientCommands() const { return false; }
     virtual void OnDisconnectHookObserved() {}
 
     virtual bool IsPlayerConnected(PlayerId player_id) const = 0;

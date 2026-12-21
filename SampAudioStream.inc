@@ -307,8 +307,8 @@ stock bool:SA_Hook_PlayAudioStream(playerid, const url[], Float:posX = 0.0, Floa
 
 stock SA_Hook_StopAudioStream(playerid)
 {
-    SA_StopAudioStreamForPlayer(playerid);
     SA_LeaveAudioStreamChannel(playerid);
+    SA_StopAudioStreamForPlayer(playerid);
     return 1;
 }
 

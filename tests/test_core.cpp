@@ -677,6 +677,8 @@ public:
     std::int32_t GetMaxPlayers() const override { return max_players_override; }
     bool TracksDisconnectEvents() const override { return false; }
     bool TracksGameModeLifecycle() const override { return tracks_gamemode; }
+    bool batch_client_commands{false};
+    bool BatchesClientCommands() const override { return batch_client_commands; }
 
     bool IsPlayerConnected(PlayerId player_id) const override {
         if (std::this_thread::get_id() != expected_host_thread) {
@@ -17654,8 +17656,24 @@ void TestRound74LocalFilePullBuffer() {
     std::cout << "[PASS] TestRound74LocalFilePullBuffer\n";
 }
 
+// SAS_TEST_FILTER=name1,name2 runs only the tests whose names contain one of the parts (all tests when unset).
+bool IsTestSelected(const char* name) {
+    const char* filter = std::getenv("SAS_TEST_FILTER");
+    if (!filter || !*filter) return true;
+    std::string parts(filter);
+    std::size_t start = 0;
+    while (start <= parts.size()) {
+        const std::size_t end = std::min(parts.find(',', start), parts.size());
+        const std::string part = parts.substr(start, end - start);
+        if (!part.empty() && std::string(name).find(part) != std::string::npos) return true;
+        start = end + 1;
+    }
+    return false;
+}
+
 #define RUN_TEST(fn)                                                                          \
     do {                                                                                      \
+        if (!IsTestSelected(#fn)) break;                                                      \
         g_current_test.store(#fn, std::memory_order_release);                                 \
         g_current_phase.store("(start)", std::memory_order_release);                          \
         auto _t0 = std::chrono::steady_clock::now();                                          \
@@ -21188,6 +21206,151 @@ void TestRound87OneVideoKeepsTheLogin() {
     std::cout << "[PASS] TestRound87OneVideoKeepsTheLogin\n";
 }
 
+void TestRound88StopIsSentAgain() {
+    // The SA-MP client drops a stop that arrives while it is still connecting to the stream sent just before it,
+    // and then plays that stream anyway. A stop that soon after a play is sent again until something new is sent,
+    // and on a real server only the last command of each tick reaches the client.
+    MockPlatformHost host;
+    host.players.push_back({1, {0.0f, 0.0f, 0.0f}, 0, 0});
+    PluginConfig cfg;
+    cfg.bind_ip = "127.0.0.1";
+    cfg.public_ip = "127.0.0.1";
+    cfg.http_port = "0";
+    cfg.auto_download_extractor = false;
+    cfg.auto_update_extractor = false;
+    cfg.allow_private_network_urls = true;
+    cfg.spatial_update_interval_ms = 10;
+    AudioEngine engine(host, cfg);
+    TEST_CHECK(engine.Initialize());
+    engine.SetClientStopRepeatMsForTesting(1000, 200, 500, 800);
+
+    const std::string song = "http://127.0.0.1/personal_song.mp3";
+    auto run_for = [&](int ms) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+        while (std::chrono::steady_clock::now() < until) {
+            engine.Tick();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    };
+    auto count = [&](bool play) {
+        std::lock_guard<std::mutex> lock(host.mtx);
+        return std::count_if(host.events.begin(), host.events.end(),
+                             [&](const auto& ev) { return ev.player_id == 1 && ev.play == play; });
+    };
+    auto events = [&]() {
+        std::lock_guard<std::mutex> lock(host.mtx);
+        return host.events;
+    };
+    auto clear = [&]() {
+        std::lock_guard<std::mutex> lock(host.mtx);
+        host.events.clear();
+    };
+    auto play = [&](const std::string& url) {
+        TEST_CHECK(engine.PlayAudioStreamForPlayer(1, url, StreamOptions{}) != INVALID_STREAM_ID);
+        for (int i = 0; i < 100 && count(true) == 0; ++i) run_for(10);
+        TEST_CHECK(count(true) == 1);
+    };
+
+    TEST_PHASE("1. A stop right after a play is sent again three times, then never again");
+    clear();
+    play(song);
+    TEST_CHECK(engine.StopAudioStreamForPlayer(1));
+    TEST_CHECK(count(false) == 1);
+    clear();
+    run_for(120);
+    TEST_CHECK(count(false) == 0);
+    run_for(200);
+    TEST_CHECK(count(false) == 1);
+    run_for(300);
+    TEST_CHECK(count(false) == 2);
+    run_for(300);
+    TEST_CHECK(count(false) == 3);
+    run_for(400);
+    TEST_CHECK(count(false) == 3);
+    TEST_CHECK(count(true) == 0);
+
+    TEST_PHASE("2. A stream the hook sent with the server's own native counts as a play");
+    clear();
+    engine.RegisterNativePassthroughSession(1, song, StreamOptions{});
+    TEST_CHECK(engine.StopAudioStreamForPlayer(1));
+    TEST_CHECK(count(false) == 1);
+    clear();
+    run_for(1000);
+    TEST_CHECK(count(false) == 3);
+
+    TEST_PHASE("3. A stop long after the play is sent once");
+    clear();
+    play(song);
+    run_for(1100);
+    TEST_CHECK(engine.StopAudioStreamForPlayer(1));
+    clear();
+    run_for(1000);
+    TEST_CHECK(count(false) == 0);
+
+    TEST_PHASE("4. A new stream sent before the repeat is never stopped by it");
+    clear();
+    play(song);
+    TEST_CHECK(engine.StopAudioStreamForPlayer(1));
+    clear();
+    play(song);
+    run_for(1000);
+    TEST_CHECK(count(false) == 0);
+    TEST_CHECK(engine.StopAudioStreamForPlayer(1));
+    run_for(1000);
+    clear();
+
+    TEST_PHASE("5. Inside one tick only the last change reaches the client");
+    host.batch_client_commands = true;
+    TEST_CHECK(engine.PlayAudioStreamForPlayer(1, "http://127.0.0.1/first.mp3", StreamOptions{}) != INVALID_STREAM_ID);
+    TEST_CHECK(engine.PlayAudioStreamForPlayer(1, "http://127.0.0.1/second.mp3", StreamOptions{}) != INVALID_STREAM_ID);
+    TEST_CHECK(events().empty());
+    engine.Tick();
+    {
+        const auto ev = events();
+        TEST_CHECK(ev.size() == 1);
+        TEST_CHECK(!ev.empty() && ev.back().play && ev.back().url == "http://127.0.0.1/second.mp3");
+    }
+    clear();
+    TEST_CHECK(engine.PlayAudioStreamForPlayer(1, "http://127.0.0.1/third.mp3", StreamOptions{}) != INVALID_STREAM_ID);
+    TEST_CHECK(engine.StopAudioStreamForPlayer(1));
+    engine.Tick();
+    {
+        const auto ev = events();
+        TEST_CHECK(ev.size() == 1);
+        TEST_CHECK(!ev.empty() && !ev.back().play);
+    }
+    run_for(1000);
+    clear();
+    TEST_CHECK(engine.PlayAudioStreamForPlayer(1, "http://127.0.0.1/fourth.mp3", StreamOptions{}) != INVALID_STREAM_ID);
+    TEST_CHECK(engine.StopAudioStreamForPlayer(1));
+    run_for(300);
+    TEST_CHECK(events().empty()); // The client was already silent and never heard of the fourth link
+
+    TEST_PHASE("6. A stream the hook already sent replaces what was held for the tick");
+    TEST_CHECK(engine.PlayAudioStreamForPlayer(1, "http://127.0.0.1/held.mp3", StreamOptions{}) != INVALID_STREAM_ID);
+    engine.RegisterNativePassthroughSession(1, song, StreamOptions{});
+    engine.Tick();
+    TEST_CHECK(events().empty());
+    TEST_CHECK(engine.StopAudioStreamForPlayer(1));
+    engine.Tick();
+    TEST_CHECK(count(false) == 1);
+    run_for(1000);
+    TEST_CHECK(count(false) == 4);
+    clear();
+    host.batch_client_commands = false;
+
+    TEST_PHASE("7. A player who leaves is not sent anything else");
+    play(song);
+    TEST_CHECK(engine.StopAudioStreamForPlayer(1));
+    engine.OnPlayerDisconnect(1);
+    clear();
+    run_for(1000);
+    TEST_CHECK(count(false) == 0);
+
+    engine.Shutdown();
+    std::cout << "[PASS] TestRound88StopIsSentAgain\n";
+}
+
 int main(int argc, char** argv) {
     int child_exit_code = 0;
     if (TryHandleChildMode(argc, argv, child_exit_code)) {
@@ -21306,6 +21469,7 @@ int main(int argc, char** argv) {
     RUN_TEST(TestRound85LoginChangeCallback);
     RUN_TEST(TestRound86ChunkedMediaDownload);
     RUN_TEST(TestRound87OneVideoKeepsTheLogin);
+    RUN_TEST(TestRound88StopIsSentAgain);
     g_tests_done.store(true, std::memory_order_release);
     if (watchdog_thread.joinable()) watchdog_thread.join();
     std::cout << "All core unit tests passed!\n";

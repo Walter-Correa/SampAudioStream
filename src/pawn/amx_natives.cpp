@@ -1236,8 +1236,9 @@ cell AMX_NATIVE_CALL Hooked_StopAudioStreamForPlayer(AMX* amx, cell* params) {
     if (argc < 1) return 0;
 
     PlayerId player_id = static_cast<PlayerId>(params[1]);
-    g_engine->StopAudioStreamForPlayer(player_id);
+    // Leaving first: stopping the personal stream then sends one command instead of the channel and a stop.
     g_engine->LeaveChannel(player_id);
+    g_engine->StopAudioStreamForPlayer(player_id);
     return 1;
 }
 

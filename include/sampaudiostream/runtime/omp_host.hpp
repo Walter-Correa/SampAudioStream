@@ -62,6 +62,7 @@ public:
     bool TracksDisconnectEvents() const override { return true; }
     bool UsesComponentLifecycleEvents() const override { return true; }
     bool TracksGameModeLifecycle() const override { return true; }
+    bool BatchesClientCommands() const override { return true; }
     bool IsPlayerConnected(PlayerId player_id) const override;
     std::vector<PlayerId> GetConnectedPlayers() const override;
     std::vector<PlayerSnapshot> GetConnectedPlayerSnapshots() const override;
