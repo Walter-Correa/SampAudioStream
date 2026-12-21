@@ -1332,6 +1332,7 @@ void StreamResolver::SetLoginStateLocked(LoginState state) {
     const LoginState previous = login_state_;
     login_state_ = state;
     if (state == LoginState::Missing) {
+        announced_logins_.clear();
         pending_login_changes_.push_back(LoginChange{false, {}});
     } else if (previous == LoginState::Missing) {
         const CookieSourceSnapshot& src = active_cookie_source_;
@@ -3770,11 +3771,15 @@ bool StreamResolver::ExecuteYtDlpWithAuthFallback(
                 out_age_restricted = true;
                 MaybeWarnAuthRequiredLocked(true);
             }
+            const bool first_use = announced_logins_.insert(candidate_key(c)).second;
             lock.unlock();
-            Logger::Instance().Info(
-                "YouTube challenged this server's IP; using cookies from " + cand.display_name +
-                " (profile: " + cand.profile_name +
-                "). The account logged in there is used for YouTube requests; a secondary account is recommended.");
+            const std::string login_line =
+                "YouTube login in use: " + cand.display_name + " (profile: " + cand.profile_name + ").";
+            if (first_use) {
+                Logger::Instance().Info(login_line);
+            } else {
+                Logger::Instance().Debug(login_line);
+            }
             return cand_ok;
         }
         if (cand_check == LoginCheck::Inconclusive) {

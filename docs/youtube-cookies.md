@@ -61,7 +61,7 @@ Scripts can be told when the login stops working and when it is back, to warn th
 
 * **How to confirm it worked:** Look for `[SampAudioStream]` lines in your server log:
   * Startup/hot-drop file: `Using YouTube cookies file: scriptfiles/SampAudioStream/cookies.txt` (or `Detected new YouTube cookies file...`)
-  * Browser fallback: `YouTube challenged this server's IP; using cookies from Firefox (profile: ...). The account logged in there is used for YouTube requests; a secondary account is recommended.`
+  * Browser fallback: `YouTube login in use: Firefox (profile: ...).` It is printed when YouTube asks for a login and that browser profile has a working one; the account signed in there is then used for YouTube requests. The same profile is not announced again unless the login was lost in between (with `debug` on, every time).
 * **Maintenance:**
   * *Path B (`cookies.txt`):* Exported cookies expire after a few weeks; when the `Warn` returns, repeat the private-window export and overwrite `scriptfiles/SampAudioStream/cookies.txt`.
   * *Path A (Firefox):* Cookies renew naturally as long as the profile stays signed in. If the session is signed out, sign in again and play another video: the change is noticed in about a minute (or, when no browser cookies changed, every browser is tried again after 30 minutes). No restart is needed.

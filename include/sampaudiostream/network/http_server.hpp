@@ -79,6 +79,12 @@ public:
     std::size_t GetActiveConnectionCount(const std::string& token) const;
     std::uint64_t GetEndpointTotalConnectionCount(const std::string& token) const;
 
+    // True for an address outside the server machine and its private networks.
+    static bool IsExternalClientIp(const std::string& ip);
+    // True when an external client is listening now or was listening within the given time: the port is open.
+    bool HadExternalListenerWithin(std::chrono::steady_clock::duration window) const;
+    void CountLocalClientsAsExternalForTesting(bool enabled);
+
     void RegisterFileEndpoint(const FileEndpointInfo& info);
     void UnregisterFileEndpoint(const std::string& token);
     // Steady-clock time of the first GET received for a file endpoint; false while it was not requested.

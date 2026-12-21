@@ -1536,6 +1536,8 @@ void AudioEngine::CheckUnconnectedClients(std::chrono::steady_clock::time_point 
     bool emit_warn = false;
     PlayerId warn_pid = INVALID_PLAYER_ID;
     std::uint16_t warn_port = 0;
+    AudioStreamSourceType warn_type = AudioStreamSourceType::None;
+    std::int32_t warn_source_id = -1;
 
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1608,6 +1610,7 @@ void AudioEngine::CheckUnconnectedClients(std::chrono::steady_clock::time_point 
                     emit_warn = true;
                     warn_pid = pid;
                     warn_port = http_server_.BoundPort();
+                    DecodeClientSource(check.source_kind, check.source_id, warn_type, warn_source_id);
                 }
                 it = pending_connect_checks_.erase(it);
                 continue;
@@ -1617,14 +1620,33 @@ void AudioEngine::CheckUnconnectedClients(std::chrono::steady_clock::time_point 
     }
 
     if (emit_warn) {
-        Logger::Instance().Warn(
+        std::string source;
+        switch (warn_type) {
+            case AudioStreamSourceType::Personal: source = "personal stream "; break;
+            case AudioStreamSourceType::Channel: source = "channel "; break;
+            case AudioStreamSourceType::Global: source = "global stream "; break;
+            case AudioStreamSourceType::ChannelRange: source = "range of channel "; break;
+            default: source = "stream "; break;
+        }
+        const std::string head =
             "Player " + std::to_string(warn_pid) +
             " did not connect to the audio stream within 15 s (HTTP port " +
-            std::to_string(warn_port) + "/TCP).\n"
-            "If players hear nothing, make sure TCP port " +
-            std::to_string(warn_port) +
-            " is open in the server firewall (iptables/ufw/hosting panel) and that 'network.public_ip' is correct.\n"
-            "If only some players cannot hear anything, the cause is usually on the player's side rather than the server firewall (common causes: GTA SA radio volume set to 0 in Options > Audio, or the player's local firewall/antivirus).");
+            std::to_string(warn_port) + "/TCP). Audio: " + source + std::to_string(warn_source_id) + ".\n";
+        // A listener from outside proves the port is open, so the firewall advice would only mislead.
+        if (http_server_.HadExternalListenerWithin(std::chrono::hours(1))) {
+            Logger::Instance().Warn(
+                head +
+                "The port is open: other connections from outside the server reached it in the last hour. "
+                "The cause is most likely on this player's side (GTA SA radio volume set to 0 in Options > Audio, "
+                "the game paused or minimized, or the player's local firewall/antivirus).");
+        } else {
+            Logger::Instance().Warn(
+                head +
+                "If players hear nothing, make sure TCP port " +
+                std::to_string(warn_port) +
+                " is open in the server firewall (iptables/ufw/hosting panel) and that 'network.public_ip' is correct.\n"
+                "If only some players cannot hear anything, the cause is usually on the player's side rather than the server firewall (common causes: GTA SA radio volume set to 0 in Options > Audio, or the player's local firewall/antivirus).");
+        }
     }
 
     for (const auto& item : expired) {
@@ -2621,11 +2643,14 @@ void AudioEngine::FlushClientCommands() {
         for (PlayerId pid : pending_client_order_) {
             auto it = pending_client_cmds_.find(pid);
             if (it == pending_client_cmds_.end()) continue;
+            // Taken out here: a command dropped and held again in the same tick leaves the player twice in the order.
+            PlayerAudioCommand cmd = std::move(it->second);
+            pending_client_cmds_.erase(it);
             auto known = client_playing_.find(pid);
-            if (!it->second.play && known != client_playing_.end() && !known->second) {
+            if (!cmd.play && known != client_playing_.end() && !known->second) {
                 continue; // Started and stopped inside this tick: the client never heard of it
             }
-            out.push_back(std::move(it->second));
+            out.push_back(std::move(cmd));
         }
         pending_client_cmds_.clear();
         pending_client_order_.clear();

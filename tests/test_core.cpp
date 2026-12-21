@@ -12742,7 +12742,7 @@ void TestRound51YouTubeAutoCookies() {
         TEST_CHECK(resolver.GetCookieDiscoveryCountForTesting() == 1);
         TEST_CHECK(count_logs_matching(
             LogSeverity::Info,
-            "YouTube challenged this server's IP; using cookies from Firefox (profile: newest.default-release)") == 1);
+            "YouTube login in use: Firefox (profile: newest.default-release).") == 1);
 
         // Next call uses Firefox immediately on first attempt without re-discovery
         ResolveResult r2 = resolver.Resolve("https://www.youtube.com/watch?v=r51_ff2");
@@ -12783,13 +12783,49 @@ void TestRound51YouTubeAutoCookies() {
         TEST_CHECK(seen_browser_specs[1] == "firefox:" + ff_new.string());
         TEST_CHECK(seen_browser_specs[2] == "firefox:" + ff_old.string());
         TEST_CHECK(seen_browser_specs[3] == "chrome:" + chrome_def.string());
-        TEST_CHECK(count_logs_matching(LogSeverity::Info, "using cookies from Chrome (profile: Default)") == 1);
+        TEST_CHECK(count_logs_matching(LogSeverity::Info, "YouTube login in use: Chrome (profile: Default).") == 1);
 
         // Search uses pinned Chrome directly
         SearchExecutionResult sr = resolver.Search("test query", 5);
         TEST_CHECK(sr.success && sr.items.size() == 1);
         TEST_CHECK(seen_browser_specs.size() == 5);
         TEST_CHECK(seen_browser_specs[4] == "chrome:" + chrome_def.string());
+    }
+
+    // 3b. A profile already named in the log is not announced again when the login moves back to it, except in debug
+    TEST_PHASE("3b. A browser login is announced once per profile");
+    {
+        clear_logs();
+        const std::filesystem::path base3b = temp_root / "case3b";
+        std::filesystem::create_directories(base3b, fec);
+        PluginConfig cfg = make_cfg(base3b);
+        BinaryManager bm(cfg);
+        init_bm(bm);
+        MetadataCache cache(32, 300);
+        StreamResolver resolver(cfg, bm, cache);
+        const bool debug_before = Logger::Instance().IsDebugEnabled();
+        Logger::Instance().SetDebugEnabled(true);
+
+        std::string working = "firefox:" + ff_new.string();
+        resolver.SetYtDlpTestHook([&](const std::vector<std::string>& args, std::string& out_stdout, std::string& out_stderr, int, const std::atomic<bool>*) -> bool {
+            if (find_arg_val(args, "--cookies-from-browser") == working) {
+                out_stdout = valid_media_json;
+                return true;
+            }
+            out_stderr = "ERROR: Sign in to confirm you're not a bot";
+            return false;
+        });
+        TEST_CHECK(resolver.Resolve("https://www.youtube.com/watch?v=r51_an1").success);
+        working = "chrome:" + chrome_def.string();
+        TEST_CHECK(resolver.Resolve("https://www.youtube.com/watch?v=r51_an2").success);
+        working = "firefox:" + ff_new.string();
+        TEST_CHECK(resolver.Resolve("https://www.youtube.com/watch?v=r51_an3").success);
+        Logger::Instance().SetDebugEnabled(debug_before);
+
+        const std::string firefox_line = "YouTube login in use: Firefox (profile: newest.default-release).";
+        TEST_CHECK(count_logs_matching(LogSeverity::Info, firefox_line) == 1);
+        TEST_CHECK(count_logs_matching(LogSeverity::Info, "YouTube login in use: Chrome (profile: Default).") == 1);
+        TEST_CHECK(count_logs_matching(LogSeverity::Debug, firefox_line) == 1);
     }
 
     // 4 & 10(search fail). None succeed -> SA_ERR_AUTH_REQUIRED (callback + resolver), 1 Warn, 30m/10m suppression
@@ -13395,7 +13431,7 @@ void TestRound52PartAFixes() {
             TEST_CHECK(r.success);
         }
         TEST_CHECK(resolver.GetCookieDiscoveryCountForTesting() == 1);
-        TEST_CHECK(count_logs_matching(LogSeverity::Info, "using cookies from Firefox") == 1);
+        TEST_CHECK(count_logs_matching(LogSeverity::Info, "YouTube login in use: Firefox") == 1);
     }
 
     // A5: 60s total budget across discovery candidates stops cleanly before exhausting all 4 candidates
@@ -14599,6 +14635,66 @@ void TestRound53NetworkRetryAndPortWarn() {
             }
             TEST_CHECK(count_logs(LogSeverity::Warning, "did not connect to the audio stream within 15 s") == 1);
             engine.Shutdown();
+        }
+
+        // 7f: Once a client from outside has listened, the Warn blames the player's side instead of the port; a
+        // client on the server's own machine proves nothing and keeps the port advice
+        for (const bool external : {false, true}) {
+            clear_logs();
+            Logger::Instance().SetDebugEnabled(false);
+            MockPlatformHost host;
+            host.players = {{5, {0.0f, 0.0f, 0.0f}, 0, 0}, {6, {0.0f, 0.0f, 0.0f}, 0, 0}};
+            AudioEngine engine(host, make_engine_cfg());
+            engine.SetConnectTimeoutWarningMsForTesting(600000);
+            engine.CountLocalHttpClientsAsExternalForTesting(external);
+            TEST_CHECK(engine.Initialize());
+
+            StreamOptions opts;
+            opts.process_direct_audio_files = true;
+            TEST_CHECK(engine.PlayAudioStreamForPlayer(5, wav_url, opts) != INVALID_STREAM_ID);
+            std::string delivered_url;
+            TEST_CHECK(pump_until(engine, 2000, [&]() {
+                std::lock_guard<std::mutex> lk(host.mtx);
+                for (const auto& ev : host.events) {
+                    if (ev.play && ev.player_id == 5 && ev.url.find("/s/") != std::string::npos) {
+                        delivered_url = ev.url;
+                        return true;
+                    }
+                }
+                return false;
+            }));
+            {
+                asio::io_context cio;
+                asio::ip::tcp::socket csock(cio);
+                csock.connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), engine.GetHttpPort()));
+                const std::string req =
+                    "GET " + delivered_url.substr(delivered_url.find("/s/")) + " HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n";
+                asio::write(csock, asio::buffer(req));
+                std::array<char, 256> hdr_buf{};
+                asio::error_code rec;
+                const std::size_t n = csock.read_some(asio::buffer(hdr_buf), rec);
+                TEST_CHECK(std::string(hdr_buf.data(), n).find("200") != std::string::npos);
+            }
+
+            engine.SetConnectTimeoutWarningMsForTesting(150);
+            const StreamId sid6 = engine.PlayAudioStreamForPlayer(6, wav_url, opts);
+            TEST_CHECK(sid6 != INVALID_STREAM_ID);
+            TEST_CHECK(pump_until(engine, 2500, [&]() {
+                return count_logs(LogSeverity::Warning, "Player 6 did not connect to the audio stream within 15 s") >= 1;
+            }));
+            TEST_CHECK(count_logs(LogSeverity::Warning, "Audio: personal stream " + std::to_string(sid6) + ".") == 1);
+            TEST_CHECK(count_logs(LogSeverity::Warning, "The port is open") == (external ? 1 : 0));
+            TEST_CHECK(count_logs(LogSeverity::Warning, "'network.public_ip'") == (external ? 0 : 1));
+            engine.Shutdown();
+        }
+
+        for (const char* ip : {"127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.9.9", "192.168.1.5", "169.254.1.1",
+                               "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:192.168.1.5", "unknown", ""}) {
+            TEST_CHECK(!HttpStreamingServer::IsExternalClientIp(ip));
+        }
+        for (const char* ip : {"203.0.113.7", "172.32.0.1", "172.15.0.1", "100.128.0.1", "192.169.0.1",
+                               "2001:db8::1", "::ffff:203.0.113.7"}) {
+            TEST_CHECK(HttpStreamingServer::IsExternalClientIp(ip));
         }
 
         std::filesystem::remove_all(temp_b7, fec);
@@ -19084,13 +19180,22 @@ void TestRound82BrowserLoginWithoutRestart() {
         write_cookies(s->Firefox("a.default"), "cookies.sqlite");
         TEST_CHECK(s->Next().success);
         TEST_CHECK(s->resolver.GetCookieDiscoveryCountForTesting() == 2);
-        TEST_CHECK(count_logs(LogSeverity::Info, "using cookies from Firefox") == 1);
+        TEST_CHECK(count_logs(LogSeverity::Info, "YouTube login in use: Firefox") == 1);
 
         // Pinned from here on: the next request goes straight to the browser.
         const int plain_before = s->plain_calls;
         TEST_CHECK(s->Next().success);
         TEST_CHECK(s->plain_calls == plain_before);
         TEST_CHECK(s->resolver.GetCookieDiscoveryCountForTesting() == 2);
+
+        // Lost and found again: the same profile is named in the log once more.
+        s->logged_in.clear();
+        expect_auth_required(s->Next());
+        TEST_CHECK(count_logs(LogSeverity::Info, "YouTube login in use: Firefox") == 1);
+        s->logged_in.insert(spec);
+        write_cookies(s->Firefox("a.default"), "cookies.sqlite");
+        TEST_CHECK(s->Next().success);
+        TEST_CHECK(count_logs(LogSeverity::Info, "YouTube login in use: Firefox") == 2);
     }
 
     TEST_PHASE("2. Nothing changed: no browser is tried again, even after the interval");
@@ -20157,7 +20262,7 @@ void TestRound84CompleteFirefoxLogin() {
         TEST_CHECK(seen.size() == 2 && seen[0] != seen[1]);
         TEST_CHECK(profile_files() == before);
         TEST_CHECK(s.TempEntries().empty());
-        TEST_CHECK(env.CountLogs("using cookies from Firefox (profile: a.default)") == 1);
+        TEST_CHECK(env.CountLogs("YouTube login in use: Firefox (profile: a.default).") == 1);
     }
 
     TEST_PHASE("3. Without a log, or with an empty one, the profile itself is used");
@@ -21325,6 +21430,23 @@ void TestRound88StopIsSentAgain() {
     TEST_CHECK(engine.StopAudioStreamForPlayer(1));
     run_for(300);
     TEST_CHECK(events().empty()); // The client was already silent and never heard of the fourth link
+
+    TEST_PHASE("5b. A stop sent at once between two changes of a tick does not send the last one twice");
+    clear();
+    play("http://127.0.0.1/radio.mp3");
+    clear();
+    TEST_CHECK(engine.StopAudioStreamForPlayer(1));
+    TEST_CHECK(!engine.StopAudioStreamForPlayer(1)); // Nothing left to stop: sent at once, in place of the held stop
+    TEST_CHECK(engine.PlayAudioStreamForPlayer(1, "http://127.0.0.1/click.mp3", StreamOptions{}) != INVALID_STREAM_ID);
+    run_for(100);
+    {
+        const auto ev = events();
+        TEST_CHECK(ev.size() == 2);
+        TEST_CHECK(ev.size() == 2 && !ev[0].play && ev[1].play && ev[1].url == "http://127.0.0.1/click.mp3");
+    }
+    TEST_CHECK(engine.StopAudioStreamForPlayer(1));
+    run_for(1000);
+    clear();
 
     TEST_PHASE("6. A stream the hook already sent replaces what was held for the tick");
     TEST_CHECK(engine.PlayAudioStreamForPlayer(1, "http://127.0.0.1/held.mp3", StreamOptions{}) != INVALID_STREAM_ID);

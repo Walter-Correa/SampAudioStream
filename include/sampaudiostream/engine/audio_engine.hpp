@@ -522,6 +522,9 @@ public:
     void SetConnectTimeoutWarningMsForTesting(std::int64_t timeout_ms) {
         connect_warn_timeout_ms_.store(timeout_ms, std::memory_order_relaxed);
     }
+    void CountLocalHttpClientsAsExternalForTesting(bool enabled) {
+        http_server_.CountLocalClientsAsExternalForTesting(enabled);
+    }
     void PollLiveTitlesAtForTesting(std::chrono::steady_clock::time_point now) {
         PollLiveTitles(now);
     }

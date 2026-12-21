@@ -156,12 +156,17 @@ To run only some tests, set `SAS_TEST_FILTER` to a comma-separated list of parts
   - The SA-MP client ignores a stop that arrives while it is still connecting to the stream sent just before it, and then plays that stream anyway. This happened, for example, when a player left a channel next to a car with speakers on and was muted right after: the car's music kept playing even though the server had stopped it. A stop sent within `10` s of a play is now sent again after `1.5`, `5` and `10` s, while the player should still hear nothing and unless something new was sent in between.
 - **One Command per Player and Tick**:
   - Scripts often change a player's audio several times in one callback (leave a channel, stop a stream, join another). Each change used to reach the client at once, so it could get a play immediately followed by a stop or another play, and the client could keep the wrong one or play both. Commands are now held until the end of the server tick and only the last one per player is sent. Something started and stopped inside the same tick never reaches the client.
+  - The client writes its own `Audio stream: <url>` line in the chat when it receives a play, which now happens after every message sent in the same callback. A script that hides that line by clearing the chat right after the play must clear it from a short timer (about `200` ms) instead.
 - **Fewer Leftover Sounds and Streams**:
   - `StopAudioStreamForPlayer` (hooked native and include) now leaves the channel before stopping the personal stream, so a player in a channel no longer gets the channel and then a stop.
   - Muting personal audio (`SA_SetPlayerAudioStreamMuted(playerid, true, true)`) now ends a sound that is playing; it used to start again, cut short, after the unmute.
   - A stream played with the plain `PlayAudioStreamForPlayer` by a script without the include now waits while personal audio is muted, and gives way at once to a source with a higher priority or when the player is outside its range.
   - Joining a channel suspended for being idle no longer plays a nearby speaker or boombox for a moment before the channel comes back.
   - `OnAudioStreamError` no longer fires for a stream the script already replaced or stopped.
+- **Clearer "Did Not Connect" Warning**:
+  - The warning for a player who did not open the audio within `15` s now names the audio (personal stream, channel, global stream or channel range). When a client from outside the server has listened in the last hour, it says the port is open and points to the player's side, instead of suggesting the server firewall.
+- **Shorter YouTube Login Message**:
+  - The line logged when the plugin starts using a browser's YouTube login is now `YouTube login in use: Firefox (profile: ...).`, printed once per profile until that login is lost. With `debug` on, every switch is logged. The advice to use a secondary account stays in the [YouTube login guide](docs/youtube-cookies.md).
 - **Running Only Some Tests**:
   - `SAS_TEST_FILTER` runs only the tests whose names contain one of its comma-separated parts, so the suite can be split into parts that run at the same time. Without it, every test runs, as before.
 

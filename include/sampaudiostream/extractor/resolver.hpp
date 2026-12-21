@@ -334,6 +334,7 @@ private:
     bool cookie_discovery_in_progress_{false};
     bool configured_cookies_file_missing_{false};
     bool cookies_file_expired_{false};
+    std::unordered_set<std::string> announced_logins_;  // Browser profiles already named in the log since the last login loss
     bool have_default_cookies_mtime_{false};
     std::filesystem::file_time_type default_cookies_mtime_{};
     // The wait after a browser search that found nothing.

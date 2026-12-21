@@ -772,6 +772,10 @@ struct HttpStreamingServer::Impl {
     std::unordered_map<std::string, std::size_t> endpoint_connections;
     std::unordered_map<std::string, std::uint64_t> endpoint_total_connections;
     std::unordered_map<ClientConnection*, std::shared_ptr<ClientConnection>> live_connections;
+    bool count_local_as_external{false};
+    std::size_t external_listeners{0};
+    bool had_external_listener{false};
+    std::chrono::steady_clock::time_point last_external_listener{};
 
     enum class RejectReason {
         None,
@@ -824,9 +828,14 @@ struct HttpStreamingServer::Impl {
         live_connections[conn.get()] = conn;
     }
 
-    void BindConnectionEndpoint(const std::string& token) {
+    void BindConnectionEndpoint(const std::string& ip, const std::string& token) {
         if (token.empty()) return;
         std::lock_guard<std::mutex> lock(connections_mutex);
+        if (count_local_as_external || HttpStreamingServer::IsExternalClientIp(ip)) {
+            ++external_listeners;
+            had_external_listener = true;
+            last_external_listener = std::chrono::steady_clock::now();
+        }
         ++endpoint_connections[token];
         ++endpoint_total_connections[token];
     }
@@ -843,6 +852,11 @@ struct HttpStreamingServer::Impl {
                 else --(it->second);
             }
             if (!token.empty()) {
+                if (external_listeners > 0 &&
+                    (count_local_as_external || HttpStreamingServer::IsExternalClientIp(ip))) {
+                    --external_listeners;
+                    last_external_listener = std::chrono::steady_clock::now();
+                }
                 auto eit = endpoint_connections.find(token);
                 if (eit != endpoint_connections.end()) {
                     if (eit->second <= 1) endpoint_connections.erase(eit);
@@ -952,8 +966,8 @@ struct HttpStreamingServer::Impl {
                                std::uint32_t br_kbps) {
                             ReportServedOffset(token, init_off, served_off, first_sent, br_kbps);
                         },
-                        [this](const std::string& token) {
-                            BindConnectionEndpoint(token);
+                        [this, remote_ip](const std::string& token) {
+                            BindConnectionEndpoint(remote_ip, token);
                         },
                         [this](ClientConnection* raw, const std::string& ip, const std::string& token) {
                             OnConnectionClosed(raw, ip, token);
@@ -1181,6 +1195,8 @@ void HttpStreamingServer::Stop() {
         impl_->endpoint_total_connections.clear();
         impl_->ip_connections.clear();
         impl_->total_connections = 0;
+        impl_->external_listeners = 0;
+        impl_->had_external_listener = false;
     }
     remaining_connections.clear();
 
@@ -1301,6 +1317,38 @@ std::uint64_t HttpStreamingServer::GetEndpointTotalConnectionCount(const std::st
     std::lock_guard<std::mutex> lock(impl_->connections_mutex);
     auto it = impl_->endpoint_total_connections.find(token);
     return it != impl_->endpoint_total_connections.end() ? it->second : 0;
+}
+
+bool HttpStreamingServer::IsExternalClientIp(const std::string& ip) {
+    std::error_code ec;
+    asio::ip::address addr = asio::ip::make_address(ip, ec);
+    if (ec) return false;
+    if (addr.is_v6()) {
+        const auto v6 = addr.to_v6();
+        if (!v6.is_v4_mapped()) {
+            return !v6.is_loopback() && !v6.is_unspecified() && !v6.is_link_local() &&
+                   !v6.is_site_local() && (v6.to_bytes()[0] & 0xFE) != 0xFC;
+        }
+        addr = asio::ip::make_address_v4(asio::ip::v4_mapped, v6);
+    }
+    const auto b = addr.to_v4().to_bytes();
+    return !(b[0] == 0 || b[0] == 10 || b[0] == 127 ||
+             (b[0] == 100 && (b[1] & 0xC0) == 64) ||
+             (b[0] == 169 && b[1] == 254) ||
+             (b[0] == 172 && (b[1] & 0xF0) == 16) ||
+             (b[0] == 192 && b[1] == 168));
+}
+
+bool HttpStreamingServer::HadExternalListenerWithin(std::chrono::steady_clock::duration window) const {
+    std::lock_guard<std::mutex> lock(impl_->connections_mutex);
+    if (impl_->external_listeners > 0) return true;
+    return impl_->had_external_listener &&
+           (std::chrono::steady_clock::now() - impl_->last_external_listener) <= window;
+}
+
+void HttpStreamingServer::CountLocalClientsAsExternalForTesting(bool enabled) {
+    std::lock_guard<std::mutex> lock(impl_->connections_mutex);
+    impl_->count_local_as_external = enabled;
 }
 
 void HttpStreamingServer::RegisterFileEndpoint(const FileEndpointInfo& info) {
