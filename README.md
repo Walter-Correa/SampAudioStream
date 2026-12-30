@@ -151,7 +151,7 @@ To run only some tests, set `SAS_TEST_FILTER` to a comma-separated list of parts
 <details>
 <summary>Show the version history</summary>
 
-### Unreleased
+### 2.6.1 — 30/12/2026
 - **Stopped Audio No Longer Keeps Playing**:
   - The SA-MP client ignores a stop that arrives while it is still connecting to the stream sent just before it, and then plays that stream anyway. This happened, for example, when a player left a channel next to a car with speakers on and was muted right after: the car's music kept playing even though the server had stopped it. A stop sent within `10` s of a play is now sent again after `1.5`, `5` and `10` s, while the player should still hear nothing and unless something new was sent in between.
 - **One Command per Player and Tick**:
